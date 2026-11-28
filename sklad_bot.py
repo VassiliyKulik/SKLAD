@@ -41,7 +41,7 @@ ADMIN_IDS: set[int] = {
     if x.strip().isdigit()
 }
 LOW_STOCK_THRESHOLD = 0.0
-BOT_VERSION = os.getenv("BOT_VERSION", "2026.11.28-pricing-toggle")
+BOT_VERSION = os.getenv("BOT_VERSION", "2026.11.28-rashod-retail-only")
 
 logging.basicConfig(level=logging.INFO)
 if not BOT_TOKEN:
@@ -1081,7 +1081,8 @@ def db_import_movements_rows(
             canon_cat = r["category"] or cat_row["category"] or "Основное"
             cur_cost = float(cat_row["cost_price"] or 0.0)
             cur_retail = float(cat_row["retail_price"] or 0.0)
-            mov_cost = cur_cost if row_cost is None else float(row_cost)
+            # При расходе себестоимость всегда берётся из карточки позиции и не меняется
+            mov_cost = cur_cost if op_type == "Расход" else (cur_cost if row_cost is None else float(row_cost))
             mov_retail = cur_retail if row_retail is None else float(row_retail)
 
             if op_type == "Приход" and (row_cost is not None or row_retail is not None):
@@ -1226,6 +1227,7 @@ def db_import_stock_rows(
             diff = target_qty - cur_bal
             if abs(diff) > 1e-9:
                 op_type = "Приход" if diff > 0 else "Расход"
+                mov_c = cur_cost if op_type == "Расход" else upd_cost
                 cur.execute(
                     """
                     INSERT INTO movements (
@@ -1234,7 +1236,7 @@ def db_import_stock_rows(
                     )
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Корректировка по файлу остатков', ?, ?, ?)
                     """,
-                    (workspace_id, today_str, op_type, canon_name, abs(diff), canon_unit, canon_cat, upd_cost, upd_retail, actor_name, actor_tg_id, now_str),
+                    (workspace_id, today_str, op_type, canon_name, abs(diff), canon_unit, canon_cat, mov_c, upd_retail, actor_name, actor_tg_id, now_str),
                 )
                 adjusted_items += 1
             else:
@@ -2989,7 +2991,7 @@ async def start_import_movements_file(message: types.Message, state: FSMContext)
     )
     await state.set_state(ImportMovementsStates.waiting_file)
     price_hint = (
-        "\n• Опциональные колонки цен: <b>Себестоимость</b> и <b>Розничная цена</b>."
+        "\n• Опциональные колонки цен: <b>Себестоимость</b> и <b>Розничная цена</b> (при расходе себестоимость берётся из карточки товара)."
         if pricing_enabled
         else ""
     )
@@ -4354,6 +4356,12 @@ async def _after_quantity_accepted(target_message: types.Message, state: FSMCont
         await ask_comment_step(target_message, state, qty, edit=edit)
         return
 
+    # При расходе себестоимость не запрашивается и не меняется — берётся из карточки товара
+    if data.get("op_type") == "Расход":
+        def_cost = float(data.get("item_cost_price") or 0.0)
+        await _ask_op_retail(target_message, state, def_cost, edit=edit)
+        return
+
     def_cost = float(data.get("item_cost_price") or 0.0)
     await state.update_data(op_cost_price=def_cost)
     await state.set_state(OperationStates.entering_op_cost)
@@ -4393,6 +4401,7 @@ async def opcost_text(message: types.Message, state: FSMContext):
 async def _ask_op_retail(target_message: types.Message, state: FSMContext, cost_val: float, edit: bool = False):
     await state.update_data(op_cost_price=cost_val)
     data = await state.get_data()
+    qty = float(data.get("quantity") or 0.0)
     def_retail = float(data.get("item_retail_price") or 0.0)
     await state.update_data(op_retail_price=def_retail)
     await state.set_state(OperationStates.entering_op_retail)
@@ -4402,10 +4411,16 @@ async def _ask_op_retail(target_message: types.Message, state: FSMContext, cost_
             [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")],
         ]
     )
-    msg = (
-        f"Себестоимость: <b>{format_price_val(cost_val)}</b>\n"
-        f"Введите <b>розничную цену</b> за единицу для этой операции или нажмите кнопку:"
-    )
+    if data.get("op_type") == "Расход":
+        msg = (
+            f"Количество: <b>{qty:g}</b> (себестоимость: <b>{format_price_val(cost_val)}</b>)\n"
+            f"Введите <b>розничную цену</b> за единицу для этой операции или нажмите кнопку:"
+        )
+    else:
+        msg = (
+            f"Себестоимость: <b>{format_price_val(cost_val)}</b>\n"
+            f"Введите <b>розничную цену</b> за единицу для этой операции или нажмите кнопку:"
+        )
     if edit:
         await target_message.edit_text(msg, reply_markup=markup)
     else:
@@ -4507,7 +4522,10 @@ async def confirm_save_handler(callback: types.CallbackQuery, state: FSMContext)
     op_date = data["op_date"]
     unit = data.get("item_unit", "")
     category = data.get("item_category", "")
-    cost_price = float(data.get("op_cost_price") or 0.0)
+    if op_type == "Расход":
+        cost_price = float(data.get("item_cost_price") or 0.0)
+    else:
+        cost_price = float(data.get("op_cost_price") or 0.0)
     retail_price = float(data.get("op_retail_price") or 0.0)
     comment = data.get("comment", "")
 
@@ -4530,6 +4548,7 @@ async def confirm_save_handler(callback: types.CallbackQuery, state: FSMContext)
             cost_price=cost_price,
             retail_price=retail_price,
         )
+        # При расходе себестоимость товара не обновляется; при приходе обновляем цены, если они заданы
         if pricing_enabled and op_type == "Приход" and (cost_price > 0 or retail_price > 0):
             db_update_catalog_prices(
                 ws_id,
