@@ -7,7 +7,7 @@ import os
 import re
 import secrets
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from aiogram import Bot, Dispatcher, F, types
@@ -41,7 +41,9 @@ ADMIN_IDS: set[int] = {
     if x.strip().isdigit()
 }
 LOW_STOCK_THRESHOLD = 0.0
-BOT_VERSION = os.getenv("BOT_VERSION", "2026.11.28-templates-device-time")
+TZ_OFFSET_HOURS = float(os.getenv("TIMEZONE_OFFSET_HOURS", "5"))
+DEVICE_TZ = timezone(timedelta(hours=TZ_OFFSET_HOURS))
+BOT_VERSION = os.getenv("BOT_VERSION", "2026.11.28-tz-fix")
 
 PERMISSIONS_META: dict[str, str] = {
     "can_income": "Приход товара",
@@ -78,7 +80,7 @@ def esc(val: object) -> str:
 
 
 def now_device_dt() -> datetime:
-    return datetime.now()
+    return datetime.now(DEVICE_TZ)
 
 
 def now_device_date() -> str:
@@ -4874,7 +4876,7 @@ async def process_date_choice(callback: types.CallbackQuery, state: FSMContext):
         await push_nav_state(state, OperationStates.entering_custom_date)
         await callback.message.edit_text(
             "Введите дату и время в формате <code>ДД.ММ.ГГГГ ЧЧ:ММ</code> или только дату <code>ДД.ММ.ГГГГ</code> "
-            "(например: <code>28.11.2026 20:10</code>):"
+            "(например: <code>28.11.2026 20:29</code>):"
         )
     else:
         chosen_dt = parse_op_date(val) or now_device_datetime_hm()
@@ -4889,7 +4891,7 @@ async def process_custom_date(message: types.Message, state: FSMContext):
     if not date_str:
         await message.answer(
             "Неверный формат. Введите <code>ДД.ММ.ГГГГ ЧЧ:ММ</code> или <code>ДД.ММ.ГГГГ</code> "
-            "(например: <code>28.11.2026 20:10</code>):"
+            "(например: <code>28.11.2026 20:29</code>):"
         )
         return
     await show_items_or_categories(message, state, date_str, edit=False, record_nav=True)
@@ -5492,7 +5494,7 @@ async def hist_date_menu_cb(callback: types.CallbackQuery, state: FSMContext):
         ]
     )
     await callback.message.edit_text(
-        f"🏬 <b>Склад: {esc(ws['title'])}</b>\nВыберите дату или введите в формате <code>ДД.ММ.ГГГГ</code>:",
+        f"🏬 <b>Склад: {esc(ws['title'])}</b>\nВыберите дату кнопкой или введите в формате <code>ДД.ММ.ГГГГ</code>:",
         reply_markup=markup,
     )
     await callback.answer()
@@ -5500,54 +5502,51 @@ async def hist_date_menu_cb(callback: types.CallbackQuery, state: FSMContext):
 
 @dp.callback_query(F.data.startswith("hist_d:"))
 async def hist_by_date_cb(callback: types.CallbackQuery, state: FSMContext):
-    _, ws_id_str, date_str = callback.data.split(":", 2)
+    _, ws_id_str, d_str = callback.data.split(":", 2)
     ws_id = int(ws_id_str)
     ws = db_get_workspace_info(ws_id)
     await state.clear()
-    rows = db_get_movements_by_date(ws_id, date_str, limit=30)
+    rows = db_get_movements_by_date(ws_id, d_str, limit=30)
     is_admin = callback.from_user.id in ADMIN_IDS
     pricing_enabled = bool(ws.get("pricing_enabled")) if ws else False
     ws_title = ws["title"] if ws else "Склад"
     if not rows:
-        await callback.message.edit_text(f"🏬 <b>Склад: {esc(ws_title)}</b>\nЗа <b>{esc(date_str)}</b> операций не найдено.")
+        await callback.message.edit_text(f"🏬 <b>Склад: {esc(ws_title)}</b>\nОпераций за <b>{esc(d_str)}</b> не найдено.")
         await callback.answer()
         return
     formatted = format_movements_lines(rows, callback.message.chat, is_admin, pricing_enabled=pricing_enabled)
     await callback.message.edit_text(
-        f"🏬 <b>Склад: {esc(ws_title)}</b>\n📅 <b>Операции за {esc(date_str)} ({len(formatted)}):</b>\n\n" + "\n".join(formatted)
+        f"🏬 <b>Склад: {esc(ws_title)}</b>\n📅 <b>Операции за {esc(d_str)} ({len(formatted)}):</b>\n\n" + "\n".join(formatted)
     )
     await callback.answer()
 
 
 @dp.message(HistoryFilterStates.entering_date)
 async def hist_by_date_text(message: types.Message, state: FSMContext):
-    raw = (message.text or "").strip()
-    parsed = parse_op_date(raw)
+    raw_d = (message.text or "").strip()
+    parsed = None
+    for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d/%m/%Y", "%d.%m.%y"):
+        try:
+            parsed = datetime.strptime(raw_d, fmt).strftime("%d.%m.%Y")
+            break
+        except ValueError:
+            continue
     if not parsed:
         await message.answer("Введите дату в формате <code>ДД.ММ.ГГГГ</code> (например: <code>28.11.2026</code>):")
         return
-    date_only = parsed.split(" ", 1)[0]
     data = await state.get_data()
     ws_id = int(data["hist_ws_id"])
     ws_title = data.get("hist_ws_title") or "Склад"
     pricing_enabled = bool(data.get("pricing_enabled"))
     await state.clear()
-    rows = db_get_movements_by_date(ws_id, date_only, limit=30)
+    rows = db_get_movements_by_date(ws_id, parsed, limit=30)
     is_admin = message.from_user.id in ADMIN_IDS
     if not rows:
-        await send_with_fresh_keyboard(
-            message,
-            f"🏬 <b>Склад: {esc(ws_title)}</b>\nЗа <b>{esc(date_only)}</b> операций не найдено.",
-            has_workspace=True,
-            pricing_enabled=pricing_enabled,
-        )
+        await message.answer(f"🏬 <b>Склад: {esc(ws_title)}</b>\nОпераций за <b>{esc(parsed)}</b> не найдено.")
         return
     formatted = format_movements_lines(rows, message.chat, is_admin, pricing_enabled=pricing_enabled)
-    await send_with_fresh_keyboard(
-        message,
-        f"🏬 <b>Склад: {esc(ws_title)}</b>\n📅 <b>Операции за {esc(date_only)} ({len(formatted)}):</b>\n\n" + "\n".join(formatted),
-        has_workspace=True,
-        pricing_enabled=pricing_enabled,
+    await message.answer(
+        f"🏬 <b>Склад: {esc(ws_title)}</b>\n📅 <b>Операции за {esc(parsed)} ({len(formatted)}):</b>\n\n" + "\n".join(formatted)
     )
 
 
@@ -5565,37 +5564,38 @@ async def hist_item_menu_cb(callback: types.CallbackQuery, state: FSMContext):
         hist_ws_id=ws_id,
         hist_ws_title=ws["title"],
         pricing_enabled=bool(ws.get("pricing_enabled")),
+        hist_catalog=catalog,
     )
     buttons = [
-        [InlineKeyboardButton(text=item["name"], callback_data=f"hist_it:{ws_id}:{item['id']}")]
-        for item in catalog[:25]
+        [InlineKeyboardButton(text=it["name"], callback_data=f"hist_it:{ws_id}:{it['id']}")]
+        for it in catalog[:25]
     ]
     buttons.append([InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")])
     await callback.message.edit_text(
-        f"🏬 <b>Склад: {esc(ws['title'])}</b>\nВыберите позицию из списка или введите часть названия текстом:",
+        f"🏬 <b>Склад: {esc(ws['title'])}</b>\nВыберите позицию кнопкой или введите её название для поиска:",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
     )
     await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("hist_it:"))
-async def hist_by_item_cb(callback: types.CallbackQuery, state: FSMContext):
+async def hist_by_item_id_cb(callback: types.CallbackQuery, state: FSMContext):
     _, ws_id_str, item_id_str = callback.data.split(":", 2)
     ws_id = int(ws_id_str)
     item_id = int(item_id_str)
     ws = db_get_workspace_info(ws_id)
     item = db_get_catalog_item(ws_id, item_id)
     await state.clear()
-    ws_title = ws["title"] if ws else "Склад"
-    pricing_enabled = bool(ws.get("pricing_enabled")) if ws else False
     if not item:
         await callback.message.edit_text("Позиция не найдена.")
         await callback.answer()
         return
     rows = db_get_movements_by_item(ws_id, item["name"], limit=25)
     is_admin = callback.from_user.id in ADMIN_IDS
+    pricing_enabled = bool(ws.get("pricing_enabled")) if ws else False
+    ws_title = ws["title"] if ws else "Склад"
     if not rows:
-        await callback.message.edit_text(f"🏬 <b>Склад: {esc(ws_title)}</b>\nПо позиции <b>«{esc(item['name'])}»</b> операций пока нет.")
+        await callback.message.edit_text(f"🏬 <b>Склад: {esc(ws_title)}</b>\nОпераций по позиции <b>{esc(item['name'])}</b> не найдено.")
         await callback.answer()
         return
     formatted = format_movements_lines(rows, callback.message.chat, is_admin, pricing_enabled=pricing_enabled)
@@ -5615,29 +5615,21 @@ async def hist_by_item_text(message: types.Message, state: FSMContext):
     ws_id = int(data["hist_ws_id"])
     ws_title = data.get("hist_ws_title") or "Склад"
     pricing_enabled = bool(data.get("pricing_enabled"))
-    catalog = db_get_catalog(ws_id)
+    catalog = data.get("hist_catalog") or db_get_catalog(ws_id)
     matches = [x for x in catalog if query in x["name"].lower()]
     if not matches:
-        await message.answer("Позиций с таким названием не найдено. Попробуйте другой запрос или нажмите «❌ Отмена».")
+        await message.answer("Позиций по вашему запросу не найдено. Попробуйте ввести другое название:")
         return
     if len(matches) == 1:
         await state.clear()
         rows = db_get_movements_by_item(ws_id, matches[0]["name"], limit=25)
         is_admin = message.from_user.id in ADMIN_IDS
         if not rows:
-            await send_with_fresh_keyboard(
-                message,
-                f"🏬 <b>Склад: {esc(ws_title)}</b>\nПо позиции <b>«{esc(matches[0]['name'])}»</b> операций пока нет.",
-                has_workspace=True,
-                pricing_enabled=pricing_enabled,
-            )
+            await message.answer(f"🏬 <b>Склад: {esc(ws_title)}</b>\nОпераций по позиции <b>{esc(matches[0]['name'])}</b> не найдено.")
             return
         formatted = format_movements_lines(rows, message.chat, is_admin, pricing_enabled=pricing_enabled)
-        await send_with_fresh_keyboard(
-            message,
-            f"🏬 <b>Склад: {esc(ws_title)}</b>\n📦 <b>Операции по «{esc(matches[0]['name'])}» ({len(formatted)}):</b>\n\n" + "\n".join(formatted),
-            has_workspace=True,
-            pricing_enabled=pricing_enabled,
+        await message.answer(
+            f"🏬 <b>Склад: {esc(ws_title)}</b>\n📦 <b>Операции по «{esc(matches[0]['name'])}» ({len(formatted)}):</b>\n\n" + "\n".join(formatted)
         )
         return
     buttons = [
@@ -5646,174 +5638,62 @@ async def hist_by_item_text(message: types.Message, state: FSMContext):
     ]
     buttons.append([InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")])
     await message.answer(
-        f"🏬 <b>Склад: {esc(ws_title)}</b>\nНайдено позиций: <b>{len(matches)}</b>. Выберите нужную:",
+        f"Найдено позиций: <b>{len(matches)}</b>. Выберите нужную:",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
     )
 
 
 @dp.message(F.text == "📊 Текущий остаток")
-async def show_current_stock_menu(message: types.Message, state: FSMContext):
-    ws = await ensure_workspace(message, "Текущие остатки")
+async def show_stock_menu(message: types.Message, state: FSMContext):
+    ws = await ensure_workspace(message, "Текущий остаток")
     if not ws:
         return
     if not await ensure_permission_or_deny(message, ws, "can_view_stock", in_menu=False):
         return
     await state.clear()
-    ws_id = ws["id"]
-    pricing_enabled = bool(ws.get("pricing_enabled"))
-    stock_list = db_get_stock(ws_id)
+    stock_list = db_get_stock(ws["id"])
     categories = []
     for item in stock_list:
-        c = item["category"].strip() or "Основное"
-        if c not in categories:
-            categories.append(c)
+        if item["category"] not in categories:
+            categories.append(item["category"])
     await state.update_data(
-        stk_ws_id=ws_id,
-        stk_ws_title=ws["title"],
-        stk_categories=categories,
-        pricing_enabled=pricing_enabled,
-        stk_only_positive=False,
-    )
-    rows = [
-        [
-            InlineKeyboardButton(text="📋 Все остатки", callback_data=f"stk_all:{ws_id}:0"),
-            InlineKeyboardButton(text="🔍 Поиск позиции", callback_data=f"stk_srch:{ws_id}"),
-        ],
-        [InlineKeyboardButton(text="🟢 Режим: Все позиции (нажми для «Только > 0»)", callback_data=f"stk_mode:{ws_id}:all:1")],
-    ]
-    for idx, cat in enumerate(categories[:25]):
-        rows.append([InlineKeyboardButton(text=f"📁 {cat}", callback_data=f"stk_cat:{ws_id}:{idx}:0")])
-    rows.append([InlineKeyboardButton(text="❌ Закрыть", callback_data="cancel")])
-    await message.answer(
-        f"{format_ws_header(ws)}\nВыберите раздел остатков или введите название позиции для поиска:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
-    )
-
-
-@dp.callback_query(F.data.startswith("stk_mode:"))
-async def stk_toggle_mode_cb(callback: types.CallbackQuery, state: FSMContext):
-    _, ws_id_str, scope, pos_str = callback.data.split(":", 3)
-    ws_id = int(ws_id_str)
-    only_pos = pos_str == "1"
-    ws = db_get_workspace_info(ws_id)
-    if not ws:
-        await callback.message.edit_text("Склад не найден.")
-        await callback.answer()
-        return
-    pricing_enabled = bool(ws.get("pricing_enabled"))
-    stock_list = db_get_stock(ws_id)
-    categories = []
-    for item in stock_list:
-        c = item["category"].strip() or "Основное"
-        if c not in categories:
-            categories.append(c)
-    await state.update_data(stk_only_positive=only_pos, stk_categories=categories, pricing_enabled=pricing_enabled)
-
-    if scope == "all":
-        filtered = filter_stock_list(stock_list, only_pos)
-        mode_btn_txt = (
-            "🟢 Режим: Только > 0 (нажми для «Все позиции»)"
-            if only_pos
-            else "⚪️ Режим: Все позиции (нажми для «Только > 0»)"
-        )
-        next_pos = "0" if only_pos else "1"
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text=mode_btn_txt, callback_data=f"stk_mode:{ws_id}:all:{next_pos}")],
-                [InlineKeyboardButton(text="🔍 Поиск позиции", callback_data=f"stk_srch:{ws_id}")],
-                [InlineKeyboardButton(text="⬅️ К разделам", callback_data=f"stk_back:{ws_id}")],
-                [InlineKeyboardButton(text="❌ Закрыть", callback_data="cancel")],
-            ]
-        )
-        text = format_stock_lines(ws["title"], filtered, pricing_enabled=pricing_enabled, only_positive=only_pos)
-        await callback.message.edit_text(text, reply_markup=kb)
-    elif scope.startswith("cat_"):
-        cat_idx = int(scope.split("_", 1)[1])
-        cat_name = categories[cat_idx] if 0 <= cat_idx < len(categories) else "Основное"
-        cat_items = [x for x in stock_list if (x["category"].strip() or "Основное") == cat_name]
-        filtered = filter_stock_list(cat_items, only_pos)
-        mode_btn_txt = (
-            "🟢 Только > 0 (показать все)"
-            if only_pos
-            else "⚪️ Все позиции (только > 0)"
-        )
-        next_pos = "0" if only_pos else "1"
-        kb = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text=mode_btn_txt, callback_data=f"stk_mode:{ws_id}:cat_{cat_idx}:{next_pos}")],
-                [InlineKeyboardButton(text="⬅️ К разделам", callback_data=f"stk_back:{ws_id}")],
-                [InlineKeyboardButton(text="❌ Закрыть", callback_data="cancel")],
-            ]
-        )
-        heading = f"📁 <b>{esc(cat_name)}</b> (склад «{esc(ws['title'])}»{' · только > 0' if only_pos else ''}):"
-        text = format_stock_lines(ws["title"], filtered, heading=heading, pricing_enabled=pricing_enabled, only_positive=only_pos)
-        await callback.message.edit_text(text, reply_markup=kb)
-    await callback.answer()
-
-
-@dp.callback_query(F.data.startswith("stk_back:"))
-async def stk_back_to_menu_cb(callback: types.CallbackQuery, state: FSMContext):
-    ws_id = int(callback.data.split(":", 1)[1])
-    ws = db_get_workspace_info(ws_id)
-    if not ws:
-        await callback.message.edit_text("Склад не найден.")
-        await callback.answer()
-        return
-    await state.clear()
-    stock_list = db_get_stock(ws_id)
-    categories = []
-    for item in stock_list:
-        c = item["category"].strip() or "Основное"
-        if c not in categories:
-            categories.append(c)
-    await state.update_data(
-        stk_ws_id=ws_id,
-        stk_ws_title=ws["title"],
-        stk_categories=categories,
+        stock_ws_id=ws["id"],
+        stock_ws_title=ws["title"],
         pricing_enabled=bool(ws.get("pricing_enabled")),
-        stk_only_positive=False,
+        stock_categories=categories,
+        stock_list=stock_list,
     )
-    rows = [
-        [
-            InlineKeyboardButton(text="📋 Все остатки", callback_data=f"stk_all:{ws_id}:0"),
-            InlineKeyboardButton(text="🔍 Поиск позиции", callback_data=f"stk_srch:{ws_id}"),
-        ],
-        [InlineKeyboardButton(text="⚪️ Режим: Все позиции (нажми для «Только > 0»)", callback_data=f"stk_mode:{ws_id}:all:1")],
+    buttons = [
+        [InlineKeyboardButton(text="📋 Все позиции", callback_data=f"stk_all:{ws['id']}:0")],
+        [InlineKeyboardButton(text="🟢 Только в наличии (> 0)", callback_data=f"stk_all:{ws['id']}:1")],
+        [InlineKeyboardButton(text="🔍 Поиск позиции", callback_data=f"stk_search:{ws['id']}")],
     ]
-    for idx, cat in enumerate(categories[:25]):
-        rows.append([InlineKeyboardButton(text=f"📁 {cat}", callback_data=f"stk_cat:{ws_id}:{idx}:0")])
-    rows.append([InlineKeyboardButton(text="❌ Закрыть", callback_data="cancel")])
-    await callback.message.edit_text(
-        f"🏬 <b>Склад: {esc(ws['title'])}</b>\nВыберите раздел остатков или введите название позиции для поиска:",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=rows),
+    for idx, cat in enumerate(categories[:20]):
+        buttons.append([InlineKeyboardButton(text=f"📁 {cat}", callback_data=f"stk_cat:{ws['id']}:{idx}:0")])
+    buttons.append([InlineKeyboardButton(text="❌ Закрыть", callback_data="cancel")])
+    await message.answer(
+        f"{format_ws_header(ws)}\nВыберите способ просмотра остатков:",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons),
     )
-    await callback.answer()
 
 
 @dp.callback_query(F.data.startswith("stk_all:"))
 async def stk_show_all_cb(callback: types.CallbackQuery, state: FSMContext):
     parts = callback.data.split(":")
     ws_id = int(parts[1])
-    only_pos = (len(parts) > 2 and parts[2] == "1")
+    only_positive = len(parts) > 2 and parts[2] == "1"
     ws = db_get_workspace_info(ws_id)
-    if not ws:
-        await callback.message.edit_text("Склад не найден.")
-        await callback.answer()
-        return
     await state.clear()
-    pricing_enabled = bool(ws.get("pricing_enabled"))
-    stock_list = filter_stock_list(db_get_stock(ws_id), only_pos)
-    mode_btn_txt = "🟢 Только > 0 (показать все)" if only_pos else "⚪️ Все позиции (только > 0)"
-    next_pos = "0" if only_pos else "1"
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=mode_btn_txt, callback_data=f"stk_mode:{ws_id}:all:{next_pos}")],
-            [InlineKeyboardButton(text="⬅️ К разделам", callback_data=f"stk_back:{ws_id}")],
-            [InlineKeyboardButton(text="❌ Закрыть", callback_data="cancel")],
-        ]
+    pricing_enabled = bool(ws.get("pricing_enabled")) if ws else False
+    ws_title = ws["title"] if ws else "Склад"
+    stock_list = filter_stock_list(db_get_stock(ws_id), only_positive=only_positive)
+    msg_text = format_stock_lines(
+        ws_title,
+        stock_list,
+        pricing_enabled=pricing_enabled,
+        only_positive=only_positive,
     )
-    text = format_stock_lines(ws["title"], stock_list, pricing_enabled=pricing_enabled, only_positive=only_pos)
-    await callback.message.edit_text(text, reply_markup=kb)
+    await callback.message.edit_text(msg_text)
     await callback.answer()
 
 
@@ -5822,58 +5702,56 @@ async def stk_show_cat_cb(callback: types.CallbackQuery, state: FSMContext):
     parts = callback.data.split(":")
     ws_id = int(parts[1])
     cat_idx = int(parts[2])
-    only_pos = (len(parts) > 3 and parts[3] == "1")
+    only_positive = len(parts) > 3 and parts[3] == "1"
+    data = await state.get_data()
+    categories = data.get("stock_categories") or []
     ws = db_get_workspace_info(ws_id)
-    if not ws:
-        await callback.message.edit_text("Склад не найден.")
-        await callback.answer()
-        return
-    pricing_enabled = bool(ws.get("pricing_enabled"))
-    stock_list = db_get_stock(ws_id)
-    categories = []
-    for item in stock_list:
-        c = item["category"].strip() or "Основное"
-        if c not in categories:
-            categories.append(c)
-    cat_name = categories[cat_idx] if 0 <= cat_idx < len(categories) else "Основное"
-    cat_items = [x for x in stock_list if (x["category"].strip() or "Основное") == cat_name]
-    filtered = filter_stock_list(cat_items, only_pos)
+    pricing_enabled = bool(ws.get("pricing_enabled")) if ws else False
+    ws_title = ws["title"] if ws else "Склад"
+    all_stock = db_get_stock(ws_id)
+    if not categories:
+        for it in all_stock:
+            if it["category"] not in categories:
+                categories.append(it["category"])
     await state.clear()
-    mode_btn_txt = "🟢 Только > 0 (показать все)" if only_pos else "⚪️ Все позиции (только > 0)"
-    next_pos = "0" if only_pos else "1"
-    kb = InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text=mode_btn_txt, callback_data=f"stk_mode:{ws_id}:cat_{cat_idx}:{next_pos}")],
-            [InlineKeyboardButton(text="⬅️ К разделам", callback_data=f"stk_back:{ws_id}")],
-            [InlineKeyboardButton(text="❌ Закрыть", callback_data="cancel")],
-        ]
-    )
-    heading = f"📁 <b>{esc(cat_name)}</b> (склад «{esc(ws['title'])}»{' · только > 0' if only_pos else ''}):"
-    text = format_stock_lines(ws["title"], filtered, heading=heading, pricing_enabled=pricing_enabled, only_positive=only_pos)
-    await callback.message.edit_text(text, reply_markup=kb)
+    if 0 <= cat_idx < len(categories):
+        cat_name = categories[cat_idx]
+        filtered = filter_stock_list(
+            [x for x in all_stock if x["category"] == cat_name],
+            only_positive=only_positive,
+        )
+        pos_tag = " · только > 0" if only_positive else ""
+        msg_text = format_stock_lines(
+            ws_title,
+            filtered,
+            heading=f"🏬 <b>Склад: {esc(ws_title)}</b>\n📁 <b>Категория «{esc(cat_name)}»{pos_tag}:</b>",
+            pricing_enabled=pricing_enabled,
+            only_positive=only_positive,
+        )
+    else:
+        msg_text = format_stock_lines(
+            ws_title,
+            filter_stock_list(all_stock, only_positive=only_positive),
+            pricing_enabled=pricing_enabled,
+            only_positive=only_positive,
+        )
+    await callback.message.edit_text(msg_text)
     await callback.answer()
 
 
-@dp.callback_query(F.data.startswith("stk_srch:"))
-async def stk_search_prompt_cb(callback: types.CallbackQuery, state: FSMContext):
+@dp.callback_query(F.data.startswith("stk_search:"))
+async def stk_search_start_cb(callback: types.CallbackQuery, state: FSMContext):
     ws_id = int(callback.data.split(":", 1)[1])
     ws = db_get_workspace_info(ws_id)
-    if not ws:
-        await callback.message.edit_text("Склад не найден.")
-        await callback.answer()
-        return
-    data = await state.get_data()
-    only_pos = bool(data.get("stk_only_positive", False))
+    stock_list = db_get_stock(ws_id)
     await state.set_state(StockFilterStates.searching_item)
     await state.update_data(
-        stk_ws_id=ws_id,
-        stk_ws_title=ws["title"],
-        pricing_enabled=bool(ws.get("pricing_enabled")),
-        stk_only_positive=only_pos,
+        stock_ws_id=ws_id,
+        stock_ws_title=ws["title"] if ws else "Склад",
+        pricing_enabled=bool(ws.get("pricing_enabled")) if ws else False,
+        stock_list=stock_list,
     )
-    await callback.message.edit_text(
-        f"🏬 <b>Склад: {esc(ws['title'])}</b>\nВведите часть названия позиции для поиска остатка:"
-    )
+    await callback.message.edit_text("🔍 Введите часть названия позиции для просмотра остатка:")
     await callback.answer()
 
 
@@ -5884,17 +5762,19 @@ async def stk_search_text(message: types.Message, state: FSMContext):
         await message.answer("Введите часть названия позиции:")
         return
     data = await state.get_data()
-    ws_id = int(data["stk_ws_id"])
-    ws_title = data.get("stk_ws_title") or "Склад"
+    ws_id = int(data["stock_ws_id"])
+    ws_title = data.get("stock_ws_title") or "Склад"
     pricing_enabled = bool(data.get("pricing_enabled"))
-    only_pos = bool(data.get("stk_only_positive", False))
-    await state.clear()
-    stock_list = db_get_stock(ws_id)
+    stock_list = data.get("stock_list") or db_get_stock(ws_id)
     matches = [x for x in stock_list if query in x["name"].lower()]
-    matches = filter_stock_list(matches, only_pos)
-    heading = f"🔍 Поиск «{esc(message.text.strip())}» (склад «{esc(ws_title)}»{' · только > 0' if only_pos else ''}):"
-    text = format_stock_lines(ws_title, matches, heading=heading, pricing_enabled=pricing_enabled, only_positive=only_pos)
-    await send_with_fresh_keyboard(message, text, has_workspace=True, pricing_enabled=pricing_enabled)
+    await state.clear()
+    msg_text = format_stock_lines(
+        ws_title,
+        matches,
+        heading=f"🏬 <b>Склад: {esc(ws_title)}</b>\n🔍 <b>Остатки по запросу «{esc(message.text.strip())}»:</b>",
+        pricing_enabled=pricing_enabled,
+    )
+    await message.answer(msg_text)
 
 
 @dp.message(F.text == "📥 Остатки в Excel")
@@ -5905,16 +5785,15 @@ async def export_stock_excel(message: types.Message, state: FSMContext):
     if not await ensure_permission_or_deny(message, ws, "can_export", in_menu=True):
         return
     await state.clear()
-    ws_id = ws["id"]
-    ws_title = ws["title"]
     pricing_enabled = bool(ws.get("pricing_enabled"))
-    stock_list = db_get_stock(ws_id)
-    movements = db_get_all_movements_for_export(ws_id)
-    cancelled_movements = db_get_cancelled_movements(ws_id, limit=500)
+    stock_list = db_get_stock(ws["id"])
+    movements = db_get_all_movements_for_export(ws["id"])
+    cancelled_movements = db_get_cancelled_movements(ws["id"], limit=500)
     stamp = now_device_dt().strftime("%Y%m%d_%H%M")
+    dt_human = now_device_datetime_hm()
     if HAS_OPENPYXL:
         xlsx_bytes = build_stock_xlsx_bytes(
-            ws_title,
+            ws["title"],
             stock_list,
             movements,
             cancelled_movements=cancelled_movements,
@@ -5923,112 +5802,27 @@ async def export_stock_excel(message: types.Message, state: FSMContext):
         doc = BufferedInputFile(xlsx_bytes, filename=f"ostatki_{stamp}.xlsx")
         await message.answer_document(
             doc,
-            caption=f"📥 Остатки, операции и отменённые по складу «{esc(ws_title)}» ({esc(now_device_datetime_hm())})",
+            caption=f"📥 Остатки, операции и отменённые по складу «{ws['title']}» ({dt_human})",
         )
     else:
-        csv_bytes = build_stock_csv_bytes(ws_title, stock_list, pricing_enabled=pricing_enabled)
+        csv_bytes = build_stock_csv_bytes(ws["title"], stock_list, pricing_enabled=pricing_enabled)
         doc = BufferedInputFile(csv_bytes, filename=f"ostatki_{stamp}.csv")
         await message.answer_document(
             doc,
-            caption=f"📥 Остатки по складу «{esc(ws_title)}» (CSV, {esc(now_device_datetime_hm())})",
+            caption=f"📥 Остатки по складу «{ws['title']}» ({dt_human})",
         )
 
 
-@dp.message(F.text)
-async def fallback_text_handler(message: types.Message, state: FSMContext):
-    current_state = await state.get_state()
-    if current_state == StockFilterStates.searching_item.state:
-        await stk_search_text(message, state)
-        return
-    if current_state == HistoryFilterStates.entering_date.state:
-        await hist_by_date_text(message, state)
-        return
-    if current_state == HistoryFilterStates.searching_item.state:
-        await hist_by_item_text(message, state)
-        return
-    if current_state == CancelMovementStates.entering_reason.state:
-        await process_custom_cancel_reason(message, state)
-        return
-    if current_state == OperationStates.entering_custom_date.state:
-        await process_custom_date(message, state)
-        return
-    if current_state == OperationStates.entering_new_item_category_text.state:
-        await process_new_item_custom_category_text(message, state)
-        return
-    if current_state == OperationStates.entering_new_item_name.state:
-        await process_inline_new_item_name(message, state)
-        return
-    if current_state == OperationStates.entering_new_item_unit.state:
-        await process_inline_new_item_unit_text(message, state)
-        return
-    if current_state == OperationStates.entering_new_item_cost.state:
-        await op_ncost_text(message, state)
-        return
-    if current_state == OperationStates.entering_new_item_retail.state:
-        await op_nretail_text(message, state)
-        return
-    if current_state == OperationStates.searching_item.state:
-        await process_item_search_text(message, state)
-        return
-    if current_state == OperationStates.entering_quantity.state:
-        await process_quantity(message, state)
-        return
-    if current_state == OperationStates.entering_op_cost.state:
-        await opcost_text(message, state)
-        return
-    if current_state == OperationStates.entering_op_retail.state:
-        await opretail_text(message, state)
-        return
-    if current_state == OperationStates.entering_comment.state:
-        await comment_text_handler(message, state)
-        return
-    if current_state == AddCatalogStates.entering_name.state:
-        await process_catalog_name(message, state)
-        return
-    if current_state == AddCatalogStates.entering_unit.state:
-        await process_unit_text(message, state)
-        return
-    if current_state == AddCatalogStates.entering_category.state:
-        await process_category_text(message, state)
-        return
-    if current_state == AddCatalogStates.entering_cost_price.state:
-        await addcat_cost_text(message, state)
-        return
-    if current_state == AddCatalogStates.entering_retail_price.state:
-        await addcat_retail_text(message, state)
-        return
-    if current_state == EditCatalogStates.entering_name.state:
-        await process_edit_item_name(message, state)
-        return
-    if current_state == EditCatalogStates.entering_unit.state:
-        await process_edit_unit_text(message, state)
-        return
-    if current_state == EditCatalogStates.entering_category.state:
-        await process_edit_category_text(message, state)
-        return
-    if current_state == EditCatalogStates.entering_cost_price.state:
-        await process_edit_cost_text(message, state)
-        return
-    if current_state == EditCatalogStates.entering_retail_price.state:
-        await process_edit_retail_text(message, state)
-        return
-    if current_state == CreateWorkspaceStates.entering_title.state:
-        await process_create_workspace_title(message, state)
-        return
-    if current_state == EditWorkspaceStates.entering_title.state:
-        await process_edit_workspace_title(message, state)
-        return
-    if current_state == FeedbackStates.entering_message.state:
-        await process_feedback_message(message, state)
-        return
-
+@dp.message()
+async def fallback_unknown_message(message: types.Message):
     user = message.from_user
-    await db_upsert_user(user.id, user.username, user.full_name or "")
-    ws = db_get_active_workspace(user.id, is_admin=user.id in ADMIN_IDS)
+    if user:
+        await db_upsert_user(user.id, user.username, user.full_name or "")
+    ws = db_get_active_workspace(user.id, is_admin=user.id in ADMIN_IDS) if user else None
     header = f"{format_ws_header(ws)}\n" if ws else ""
     await send_with_fresh_keyboard(
         message,
-        f"{header}Выберите действие на клавиатуре ниже или нажмите <b>«📋 Меню»</b>.",
+        f"{header}Не понял команду. Воспользуйтесь кнопками меню ниже или введите /start.",
         has_workspace=bool(ws),
         pricing_enabled=bool(ws.get("pricing_enabled")) if ws else False,
         is_owner=bool(ws.get("is_owner")) if ws else False,
