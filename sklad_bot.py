@@ -41,7 +41,7 @@ ADMIN_IDS: set[int] = {
     if x.strip().isdigit()
 }
 LOW_STOCK_THRESHOLD = 0.0
-BOT_VERSION = os.getenv("BOT_VERSION", "2026.11.28-no-new-item-in-rashod-import")
+BOT_VERSION = os.getenv("BOT_VERSION", "2026.11.28-pricing-toggle")
 
 logging.basicConfig(level=logging.INFO)
 if not BOT_TOKEN:
@@ -75,6 +75,7 @@ def init_db():
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             title TEXT NOT NULL,
             owner_tg_id INTEGER NOT NULL,
+            pricing_enabled INTEGER NOT NULL DEFAULT 0,
             created_at TEXT NOT NULL
         )
         """
@@ -141,6 +142,8 @@ def init_db():
             name TEXT NOT NULL,
             unit TEXT NOT NULL,
             category TEXT NOT NULL,
+            cost_price REAL NOT NULL DEFAULT 0.0,
+            retail_price REAL NOT NULL DEFAULT 0.0,
             UNIQUE(workspace_id, name),
             FOREIGN KEY (workspace_id) REFERENCES workspaces(id)
         )
@@ -158,6 +161,8 @@ def init_db():
             quantity REAL NOT NULL,
             unit TEXT NOT NULL,
             category TEXT NOT NULL,
+            cost_price REAL NOT NULL DEFAULT 0.0,
+            retail_price REAL NOT NULL DEFAULT 0.0,
             comment TEXT NOT NULL,
             actor_name TEXT NOT NULL,
             actor_tg_id INTEGER NOT NULL,
@@ -179,6 +184,8 @@ def init_db():
             quantity REAL NOT NULL,
             unit TEXT NOT NULL,
             category TEXT NOT NULL,
+            cost_price REAL NOT NULL DEFAULT 0.0,
+            retail_price REAL NOT NULL DEFAULT 0.0,
             comment TEXT NOT NULL,
             actor_name TEXT NOT NULL,
             actor_tg_id INTEGER NOT NULL,
@@ -188,10 +195,33 @@ def init_db():
         """
     )
 
+    # Миграции существующих таблиц
     user_cols = [r["name"] for r in cur.execute("PRAGMA table_info(users)").fetchall()]
     if "workspace_id" in user_cols and "active_workspace_id" not in user_cols:
         cur.execute("ALTER TABLE users ADD COLUMN active_workspace_id INTEGER")
         cur.execute("UPDATE users SET active_workspace_id = workspace_id WHERE workspace_id IS NOT NULL")
+
+    ws_cols = [r["name"] for r in cur.execute("PRAGMA table_info(workspaces)").fetchall()]
+    if "pricing_enabled" not in ws_cols:
+        cur.execute("ALTER TABLE workspaces ADD COLUMN pricing_enabled INTEGER NOT NULL DEFAULT 0")
+
+    cat_cols = [r["name"] for r in cur.execute("PRAGMA table_info(catalog_items)").fetchall()]
+    if "cost_price" not in cat_cols:
+        cur.execute("ALTER TABLE catalog_items ADD COLUMN cost_price REAL NOT NULL DEFAULT 0.0")
+    if "retail_price" not in cat_cols:
+        cur.execute("ALTER TABLE catalog_items ADD COLUMN retail_price REAL NOT NULL DEFAULT 0.0")
+
+    mov_cols = [r["name"] for r in cur.execute("PRAGMA table_info(movements)").fetchall()]
+    if "cost_price" not in mov_cols:
+        cur.execute("ALTER TABLE movements ADD COLUMN cost_price REAL NOT NULL DEFAULT 0.0")
+    if "retail_price" not in mov_cols:
+        cur.execute("ALTER TABLE movements ADD COLUMN retail_price REAL NOT NULL DEFAULT 0.0")
+
+    canc_cols = [r["name"] for r in cur.execute("PRAGMA table_info(cancelled_movements)").fetchall()]
+    if "cost_price" not in canc_cols:
+        cur.execute("ALTER TABLE cancelled_movements ADD COLUMN cost_price REAL NOT NULL DEFAULT 0.0")
+    if "retail_price" not in canc_cols:
+        cur.execute("ALTER TABLE cancelled_movements ADD COLUMN retail_price REAL NOT NULL DEFAULT 0.0")
 
     cur.execute(
         """
@@ -314,7 +344,7 @@ def db_accept_invite_code(code: str, tg_id: int) -> tuple[str, Optional[dict]]:
     cur = conn.cursor()
     inv = cur.execute(
         """
-        SELECT wi.id, wi.workspace_id, wi.created_by_tg_id, wi.is_active, w.title, w.owner_tg_id
+        SELECT wi.id, wi.workspace_id, wi.created_by_tg_id, wi.is_active, w.title, w.owner_tg_id, w.pricing_enabled
         FROM workspace_invites wi
         JOIN workspaces w ON w.id = wi.workspace_id
         WHERE wi.code = ?
@@ -332,6 +362,7 @@ def db_accept_invite_code(code: str, tg_id: int) -> tuple[str, Optional[dict]]:
     ws_id = int(inv["workspace_id"])
     ws_title = str(inv["title"])
     owner_tg_id = int(inv["owner_tg_id"])
+    pricing_enabled = bool(inv["pricing_enabled"])
 
     existing = cur.execute(
         "SELECT role FROM workspace_members WHERE workspace_id = ? AND tg_id = ?",
@@ -357,7 +388,12 @@ def db_accept_invite_code(code: str, tg_id: int) -> tuple[str, Optional[dict]]:
     conn.close()
 
     status = "already_member" if existing else "joined"
-    return status, {"id": ws_id, "title": ws_title, "owner_tg_id": owner_tg_id}
+    return status, {
+        "id": ws_id,
+        "title": ws_title,
+        "owner_tg_id": owner_tg_id,
+        "pricing_enabled": pricing_enabled,
+    }
 
 
 def db_get_user_workspaces(tg_id: int) -> list[dict]:
@@ -365,7 +401,7 @@ def db_get_user_workspaces(tg_id: int) -> list[dict]:
     cur = conn.cursor()
     rows = cur.execute(
         """
-        SELECT w.id, w.title, w.owner_tg_id, wm.role
+        SELECT w.id, w.title, w.owner_tg_id, w.pricing_enabled, wm.role
         FROM workspace_members wm
         JOIN workspaces w ON w.id = wm.workspace_id
         WHERE wm.tg_id = ?
@@ -379,6 +415,7 @@ def db_get_user_workspaces(tg_id: int) -> list[dict]:
             "id": int(r["id"]),
             "title": r["title"],
             "owner_tg_id": int(r["owner_tg_id"]),
+            "pricing_enabled": bool(r["pricing_enabled"]),
             "role": r["role"],
         }
         for r in rows
@@ -391,7 +428,7 @@ def db_get_active_workspace(tg_id: int, is_admin: bool = False) -> Optional[dict
     if is_admin:
         row = cur.execute(
             """
-            SELECT w.id, w.title, w.owner_tg_id, wm.role
+            SELECT w.id, w.title, w.owner_tg_id, w.pricing_enabled, wm.role
             FROM users u
             JOIN workspaces w ON w.id = u.active_workspace_id
             LEFT JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.tg_id = u.tg_id
@@ -402,7 +439,7 @@ def db_get_active_workspace(tg_id: int, is_admin: bool = False) -> Optional[dict
     else:
         row = cur.execute(
             """
-            SELECT w.id, w.title, w.owner_tg_id, wm.role
+            SELECT w.id, w.title, w.owner_tg_id, w.pricing_enabled, wm.role
             FROM users u
             JOIN workspaces w ON w.id = u.active_workspace_id
             JOIN workspace_members wm ON wm.workspace_id = w.id AND wm.tg_id = u.tg_id
@@ -417,12 +454,13 @@ def db_get_active_workspace(tg_id: int, is_admin: bool = False) -> Optional[dict
             "id": int(row["id"]),
             "title": row["title"],
             "owner_tg_id": int(row["owner_tg_id"]),
+            "pricing_enabled": bool(row["pricing_enabled"]),
             "role": row["role"] or ("admin" if is_admin else "member"),
         }
 
     fallback = cur.execute(
         """
-        SELECT w.id, w.title, w.owner_tg_id, wm.role
+        SELECT w.id, w.title, w.owner_tg_id, w.pricing_enabled, wm.role
         FROM workspace_members wm
         JOIN workspaces w ON w.id = wm.workspace_id
         WHERE wm.tg_id = ?
@@ -447,6 +485,7 @@ def db_get_active_workspace(tg_id: int, is_admin: bool = False) -> Optional[dict
             "id": ws_id,
             "title": fallback["title"],
             "owner_tg_id": int(fallback["owner_tg_id"]),
+            "pricing_enabled": bool(fallback["pricing_enabled"]),
             "role": fallback["role"] or "member",
         }
 
@@ -484,13 +523,13 @@ def db_set_active_workspace(tg_id: int, workspace_id: int, is_admin: bool) -> bo
     return True
 
 
-def db_create_and_bind_workspace(tg_id: int, title: str) -> int:
+def db_create_and_bind_workspace(tg_id: int, title: str, pricing_enabled: bool = False) -> int:
     conn = get_conn()
     cur = conn.cursor()
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cur.execute(
-        "INSERT INTO workspaces (title, owner_tg_id, created_at) VALUES (?, ?, ?)",
-        (title, tg_id, now_str),
+        "INSERT INTO workspaces (title, owner_tg_id, pricing_enabled, created_at) VALUES (?, ?, ?, ?)",
+        (title, tg_id, 1 if pricing_enabled else 0, now_str),
     )
     ws_id = int(cur.lastrowid)
     cur.execute(
@@ -517,7 +556,7 @@ def db_get_workspace_info(workspace_id: int) -> Optional[dict]:
     conn = get_conn()
     cur = conn.cursor()
     row = cur.execute(
-        "SELECT id, title, owner_tg_id FROM workspaces WHERE id = ?",
+        "SELECT id, title, owner_tg_id, pricing_enabled FROM workspaces WHERE id = ?",
         (workspace_id,),
     ).fetchone()
     conn.close()
@@ -527,7 +566,33 @@ def db_get_workspace_info(workspace_id: int) -> Optional[dict]:
         "id": int(row["id"]),
         "title": row["title"],
         "owner_tg_id": int(row["owner_tg_id"]),
+        "pricing_enabled": bool(row["pricing_enabled"]),
     }
+
+
+def db_set_workspace_pricing(
+    workspace_id: int, pricing_enabled: bool, caller_tg_id: int, is_admin: bool
+) -> tuple[str, Optional[str]]:
+    conn = get_conn()
+    cur = conn.cursor()
+    ws = cur.execute(
+        "SELECT id, title, owner_tg_id FROM workspaces WHERE id = ?",
+        (workspace_id,),
+    ).fetchone()
+    if not ws:
+        conn.close()
+        return "not_found", None
+    if not is_admin and int(ws["owner_tg_id"]) != caller_tg_id:
+        conn.close()
+        return "forbidden", None
+
+    cur.execute(
+        "UPDATE workspaces SET pricing_enabled = ? WHERE id = ?",
+        (1 if pricing_enabled else 0, workspace_id),
+    )
+    conn.commit()
+    conn.close()
+    return "ok", ws["title"]
 
 
 def db_rename_workspace(
@@ -691,7 +756,7 @@ def db_list_workspaces() -> list[sqlite3.Row]:
     cur = conn.cursor()
     rows = cur.execute(
         """
-        SELECT w.id, w.title, w.owner_tg_id,
+        SELECT w.id, w.title, w.owner_tg_id, w.pricing_enabled,
                (SELECT COUNT(*) FROM workspace_members wm WHERE wm.workspace_id = w.id) AS users_count,
                (SELECT COUNT(*) FROM movements m WHERE m.workspace_id = w.id) AS ops_count
         FROM workspaces w
@@ -706,12 +771,19 @@ def db_get_catalog(workspace_id: int) -> list[dict]:
     conn = get_conn()
     cur = conn.cursor()
     rows = cur.execute(
-        "SELECT id, name, unit, category FROM catalog_items WHERE workspace_id = ? ORDER BY id ASC",
+        "SELECT id, name, unit, category, cost_price, retail_price FROM catalog_items WHERE workspace_id = ? ORDER BY id ASC",
         (workspace_id,),
     ).fetchall()
     conn.close()
     return [
-        {"id": int(r["id"]), "name": r["name"], "unit": r["unit"], "category": r["category"]}
+        {
+            "id": int(r["id"]),
+            "name": r["name"],
+            "unit": r["unit"],
+            "category": r["category"],
+            "cost_price": float(r["cost_price"] or 0.0),
+            "retail_price": float(r["retail_price"] or 0.0),
+        }
         for r in rows
     ]
 
@@ -720,13 +792,20 @@ def db_get_catalog_item(workspace_id: int, item_id: int) -> Optional[dict]:
     conn = get_conn()
     cur = conn.cursor()
     row = cur.execute(
-        "SELECT id, name, unit, category FROM catalog_items WHERE id = ? AND workspace_id = ?",
+        "SELECT id, name, unit, category, cost_price, retail_price FROM catalog_items WHERE id = ? AND workspace_id = ?",
         (item_id, workspace_id),
     ).fetchone()
     conn.close()
     if not row:
         return None
-    return {"id": int(row["id"]), "name": row["name"], "unit": row["unit"], "category": row["category"]}
+    return {
+        "id": int(row["id"]),
+        "name": row["name"],
+        "unit": row["unit"],
+        "category": row["category"],
+        "cost_price": float(row["cost_price"] or 0.0),
+        "retail_price": float(row["retail_price"] or 0.0),
+    }
 
 
 def db_catalog_name_exists(workspace_id: int, name: str, exclude_id: Optional[int] = None) -> bool:
@@ -746,12 +825,22 @@ def db_catalog_name_exists(workspace_id: int, name: str, exclude_id: Optional[in
     return row is not None
 
 
-def db_add_catalog_item(workspace_id: int, name: str, unit: str, category: str) -> int:
+def db_add_catalog_item(
+    workspace_id: int,
+    name: str,
+    unit: str,
+    category: str,
+    cost_price: float = 0.0,
+    retail_price: float = 0.0,
+) -> int:
     conn = get_conn()
     cur = conn.cursor()
     cur.execute(
-        "INSERT INTO catalog_items (workspace_id, name, unit, category) VALUES (?, ?, ?, ?)",
-        (workspace_id, name, unit, category),
+        """
+        INSERT INTO catalog_items (workspace_id, name, unit, category, cost_price, retail_price)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        (workspace_id, name, unit, category, float(cost_price or 0.0), float(retail_price or 0.0)),
     )
     item_id = int(cur.lastrowid)
     conn.commit()
@@ -760,12 +849,18 @@ def db_add_catalog_item(workspace_id: int, name: str, unit: str, category: str) 
 
 
 def db_update_catalog_item(
-    workspace_id: int, item_id: int, new_name: str, new_unit: str, new_category: str
+    workspace_id: int,
+    item_id: int,
+    new_name: str,
+    new_unit: str,
+    new_category: str,
+    new_cost_price: Optional[float] = None,
+    new_retail_price: Optional[float] = None,
 ) -> tuple[str, Optional[dict]]:
     conn = get_conn()
     cur = conn.cursor()
     cur_item = cur.execute(
-        "SELECT id, name, unit, category FROM catalog_items WHERE id = ? AND workspace_id = ?",
+        "SELECT id, name, unit, category, cost_price, retail_price FROM catalog_items WHERE id = ? AND workspace_id = ?",
         (item_id, workspace_id),
     ).fetchone()
     if not cur_item:
@@ -784,10 +879,19 @@ def db_update_catalog_item(
         "name": cur_item["name"],
         "unit": cur_item["unit"],
         "category": cur_item["category"],
+        "cost_price": float(cur_item["cost_price"] or 0.0),
+        "retail_price": float(cur_item["retail_price"] or 0.0),
     }
+    cost_val = old_data["cost_price"] if new_cost_price is None else float(new_cost_price)
+    retail_val = old_data["retail_price"] if new_retail_price is None else float(new_retail_price)
+
     cur.execute(
-        "UPDATE catalog_items SET name = ?, unit = ?, category = ? WHERE id = ? AND workspace_id = ?",
-        (new_name, new_unit, new_category, item_id, workspace_id),
+        """
+        UPDATE catalog_items
+        SET name = ?, unit = ?, category = ?, cost_price = ?, retail_price = ?
+        WHERE id = ? AND workspace_id = ?
+        """,
+        (new_name, new_unit, new_category, cost_val, retail_val, item_id, workspace_id),
     )
     cur.execute(
         """
@@ -802,6 +906,31 @@ def db_update_catalog_item(
     return "ok", old_data
 
 
+def db_update_catalog_prices(
+    workspace_id: int,
+    item_name: str,
+    cost_price: Optional[float] = None,
+    retail_price: Optional[float] = None,
+):
+    if cost_price is None and retail_price is None:
+        return
+    conn = get_conn()
+    cur = conn.cursor()
+    row = cur.execute(
+        "SELECT id, cost_price, retail_price FROM catalog_items WHERE workspace_id = ? AND lower(trim(name)) = lower(trim(?))",
+        (workspace_id, item_name),
+    ).fetchone()
+    if row:
+        c_val = float(row["cost_price"] or 0.0) if cost_price is None else float(cost_price)
+        r_val = float(row["retail_price"] or 0.0) if retail_price is None else float(retail_price)
+        cur.execute(
+            "UPDATE catalog_items SET cost_price = ?, retail_price = ? WHERE id = ?",
+            (c_val, r_val, int(row["id"])),
+        )
+        conn.commit()
+    conn.close()
+
+
 def db_get_stock(workspace_id: int) -> list[dict]:
     conn = get_conn()
     cur = conn.cursor()
@@ -812,6 +941,8 @@ def db_get_stock(workspace_id: int) -> list[dict]:
             c.name AS name,
             c.unit AS unit,
             c.category AS category,
+            c.cost_price AS cost_price,
+            c.retail_price AS retail_price,
             COALESCE(SUM(
                 CASE
                     WHEN m.op_type = 'Приход' THEN m.quantity
@@ -824,7 +955,7 @@ def db_get_stock(workspace_id: int) -> list[dict]:
             ON m.workspace_id = c.workspace_id
            AND lower(trim(m.item_name)) = lower(trim(c.name))
         WHERE c.workspace_id = ?
-        GROUP BY c.id, c.name, c.unit, c.category
+        GROUP BY c.id, c.name, c.unit, c.category, c.cost_price, c.retail_price
         ORDER BY c.category ASC, c.name ASC
         """,
         (workspace_id,),
@@ -836,6 +967,8 @@ def db_get_stock(workspace_id: int) -> list[dict]:
             "name": r["name"],
             "unit": r["unit"],
             "category": r["category"],
+            "cost_price": float(r["cost_price"] or 0.0),
+            "retail_price": float(r["retail_price"] or 0.0),
             "balance": float(r["balance"]),
         }
         for r in rows
@@ -853,6 +986,8 @@ def db_add_movement(
     comment: str,
     actor_name: str,
     actor_tg_id: int,
+    cost_price: float = 0.0,
+    retail_price: float = 0.0,
 ):
     conn = get_conn()
     cur = conn.cursor()
@@ -861,11 +996,25 @@ def db_add_movement(
         """
         INSERT INTO movements (
             workspace_id, op_date, op_type, item_name, quantity,
-            unit, category, comment, actor_name, actor_tg_id, created_at
+            unit, category, cost_price, retail_price, comment, actor_name, actor_tg_id, created_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (workspace_id, op_date, op_type, item_name, quantity, unit, category, comment, actor_name, actor_tg_id, now_str),
+        (
+            workspace_id,
+            op_date,
+            op_type,
+            item_name,
+            quantity,
+            unit,
+            category,
+            float(cost_price or 0.0),
+            float(retail_price or 0.0),
+            comment,
+            actor_name,
+            actor_tg_id,
+            now_str,
+        ),
     )
     conn.commit()
     conn.close()
@@ -896,9 +1045,11 @@ def db_import_movements_rows(
         comment = r["comment"] if r["comment"] is not None else "Загрузка операций из файла"
         req_cat = r["category"] or "Основное"
         req_unit = r["unit"] or "шт"
+        row_cost = r.get("cost_price")
+        row_retail = r.get("retail_price")
 
         cat_row = cur.execute(
-            "SELECT id, name, unit, category FROM catalog_items WHERE workspace_id = ? AND lower(trim(name)) = lower(trim(?))",
+            "SELECT id, name, unit, category, cost_price, retail_price FROM catalog_items WHERE workspace_id = ? AND lower(trim(name)) = lower(trim(?))",
             (workspace_id, name),
         ).fetchone()
 
@@ -909,28 +1060,61 @@ def db_import_movements_rows(
                     f"{prefix}(«{esc(name)}»): расход по отсутствующей позиции не добавлен"
                 )
                 continue
+            init_cost = float(row_cost or 0.0)
+            init_retail = float(row_retail or 0.0)
             cur.execute(
-                "INSERT INTO catalog_items (workspace_id, name, unit, category) VALUES (?, ?, ?, ?)",
-                (workspace_id, name, req_unit, req_cat),
+                """
+                INSERT INTO catalog_items (workspace_id, name, unit, category, cost_price, retail_price)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (workspace_id, name, req_unit, req_cat, init_cost, init_retail),
             )
             added_catalog += 1
             canon_name = name
             canon_unit = req_unit
             canon_cat = req_cat
+            mov_cost = init_cost
+            mov_retail = init_retail
         else:
             canon_name = cat_row["name"]
             canon_unit = r["unit"] or cat_row["unit"] or "шт"
             canon_cat = r["category"] or cat_row["category"] or "Основное"
+            cur_cost = float(cat_row["cost_price"] or 0.0)
+            cur_retail = float(cat_row["retail_price"] or 0.0)
+            mov_cost = cur_cost if row_cost is None else float(row_cost)
+            mov_retail = cur_retail if row_retail is None else float(row_retail)
+
+            if op_type == "Приход" and (row_cost is not None or row_retail is not None):
+                upd_c = mov_cost if row_cost is not None else cur_cost
+                upd_r = mov_retail if row_retail is not None else cur_retail
+                cur.execute(
+                    "UPDATE catalog_items SET cost_price = ?, retail_price = ? WHERE id = ?",
+                    (upd_c, upd_r, int(cat_row["id"])),
+                )
 
         cur.execute(
             """
             INSERT INTO movements (
                 workspace_id, op_date, op_type, item_name, quantity,
-                unit, category, comment, actor_name, actor_tg_id, created_at
+                unit, category, cost_price, retail_price, comment, actor_name, actor_tg_id, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (workspace_id, op_date, op_type, canon_name, qty, canon_unit, canon_cat, comment, actor_name, actor_tg_id, now_str),
+            (
+                workspace_id,
+                op_date,
+                op_type,
+                canon_name,
+                qty,
+                canon_unit,
+                canon_cat,
+                mov_cost,
+                mov_retail,
+                comment,
+                actor_name,
+                actor_tg_id,
+                now_str,
+            ),
         )
         if op_type == "Приход":
             prihod_count += 1
@@ -968,16 +1152,23 @@ def db_import_stock_rows(
         target_qty = float(r["qty"])
         category = r["category"] or "Основное"
         unit = r["unit"] or "шт"
+        row_cost = r.get("cost_price")
+        row_retail = r.get("retail_price")
 
         cat_row = cur.execute(
-            "SELECT id, name, unit, category FROM catalog_items WHERE workspace_id = ? AND lower(trim(name)) = lower(trim(?))",
+            "SELECT id, name, unit, category, cost_price, retail_price FROM catalog_items WHERE workspace_id = ? AND lower(trim(name)) = lower(trim(?))",
             (workspace_id, name),
         ).fetchone()
 
         if not cat_row:
+            init_cost = float(row_cost or 0.0)
+            init_retail = float(row_retail or 0.0)
             cur.execute(
-                "INSERT INTO catalog_items (workspace_id, name, unit, category) VALUES (?, ?, ?, ?)",
-                (workspace_id, name, unit, category),
+                """
+                INSERT INTO catalog_items (workspace_id, name, unit, category, cost_price, retail_price)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (workspace_id, name, unit, category, init_cost, init_retail),
             )
             added_catalog += 1
             if target_qty > 0:
@@ -985,27 +1176,38 @@ def db_import_stock_rows(
                     """
                     INSERT INTO movements (
                         workspace_id, op_date, op_type, item_name, quantity,
-                        unit, category, comment, actor_name, actor_tg_id, created_at
+                        unit, category, cost_price, retail_price, comment, actor_name, actor_tg_id, created_at
                     )
-                    VALUES (?, ?, 'Приход', ?, ?, ?, ?, 'Загрузка остатков из файла', ?, ?, ?)
+                    VALUES (?, ?, 'Приход', ?, ?, ?, ?, ?, ?, 'Загрузка остатков из файла', ?, ?, ?)
                     """,
-                    (workspace_id, today_str, name, target_qty, unit, category, actor_name, actor_tg_id, now_str),
+                    (workspace_id, today_str, name, target_qty, unit, category, init_cost, init_retail, actor_name, actor_tg_id, now_str),
                 )
             elif target_qty < 0:
                 cur.execute(
                     """
                     INSERT INTO movements (
                         workspace_id, op_date, op_type, item_name, quantity,
-                        unit, category, comment, actor_name, actor_tg_id, created_at
+                        unit, category, cost_price, retail_price, comment, actor_name, actor_tg_id, created_at
                     )
-                    VALUES (?, ?, 'Расход', ?, ?, ?, ?, 'Загрузка остатков из файла', ?, ?, ?)
+                    VALUES (?, ?, 'Расход', ?, ?, ?, ?, ?, ?, 'Загрузка остатков из файла', ?, ?, ?)
                     """,
-                    (workspace_id, today_str, name, abs(target_qty), unit, category, actor_name, actor_tg_id, now_str),
+                    (workspace_id, today_str, name, abs(target_qty), unit, category, init_cost, init_retail, actor_name, actor_tg_id, now_str),
                 )
         else:
             canon_name = cat_row["name"]
             canon_unit = cat_row["unit"] or unit
             canon_cat = cat_row["category"] or category
+            cur_cost = float(cat_row["cost_price"] or 0.0)
+            cur_retail = float(cat_row["retail_price"] or 0.0)
+            upd_cost = cur_cost if row_cost is None else float(row_cost)
+            upd_retail = cur_retail if row_retail is None else float(row_retail)
+
+            if row_cost is not None or row_retail is not None:
+                cur.execute(
+                    "UPDATE catalog_items SET cost_price = ?, retail_price = ? WHERE id = ?",
+                    (upd_cost, upd_retail, int(cat_row["id"])),
+                )
+
             bal_row = cur.execute(
                 """
                 SELECT COALESCE(SUM(
@@ -1028,11 +1230,11 @@ def db_import_stock_rows(
                     """
                     INSERT INTO movements (
                         workspace_id, op_date, op_type, item_name, quantity,
-                        unit, category, comment, actor_name, actor_tg_id, created_at
+                        unit, category, cost_price, retail_price, comment, actor_name, actor_tg_id, created_at
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 'Корректировка по файлу остатков', ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Корректировка по файлу остатков', ?, ?, ?)
                     """,
-                    (workspace_id, today_str, op_type, canon_name, abs(diff), canon_unit, canon_cat, actor_name, actor_tg_id, now_str),
+                    (workspace_id, today_str, op_type, canon_name, abs(diff), canon_unit, canon_cat, upd_cost, upd_retail, actor_name, actor_tg_id, now_str),
                 )
                 adjusted_items += 1
             else:
@@ -1053,7 +1255,7 @@ def db_get_recent_movements(workspace_id: int, limit: int = 10) -> list[sqlite3.
     cur = conn.cursor()
     rows = cur.execute(
         """
-        SELECT id, op_date, op_type, item_name, quantity, unit, comment, actor_name, actor_tg_id
+        SELECT id, op_date, op_type, item_name, quantity, unit, cost_price, retail_price, comment, actor_name, actor_tg_id
         FROM movements
         WHERE workspace_id = ?
         ORDER BY id DESC
@@ -1070,7 +1272,7 @@ def db_get_movements_by_date(workspace_id: int, op_date: str, limit: int = 30) -
     cur = conn.cursor()
     rows = cur.execute(
         """
-        SELECT id, op_date, op_type, item_name, quantity, unit, comment, actor_name, actor_tg_id
+        SELECT id, op_date, op_type, item_name, quantity, unit, cost_price, retail_price, comment, actor_name, actor_tg_id
         FROM movements
         WHERE workspace_id = ? AND trim(op_date) = trim(?)
         ORDER BY id DESC
@@ -1087,7 +1289,7 @@ def db_get_movements_by_item(workspace_id: int, item_name: str, limit: int = 25)
     cur = conn.cursor()
     rows = cur.execute(
         """
-        SELECT id, op_date, op_type, item_name, quantity, unit, comment, actor_name, actor_tg_id
+        SELECT id, op_date, op_type, item_name, quantity, unit, cost_price, retail_price, comment, actor_name, actor_tg_id
         FROM movements
         WHERE workspace_id = ? AND lower(trim(item_name)) = lower(trim(?))
         ORDER BY id DESC
@@ -1104,7 +1306,7 @@ def db_get_all_movements_for_export(workspace_id: int) -> list[sqlite3.Row]:
     cur = conn.cursor()
     rows = cur.execute(
         """
-        SELECT op_date, op_type, category, item_name, quantity, unit, comment, actor_name
+        SELECT op_date, op_type, category, item_name, quantity, unit, cost_price, retail_price, comment, actor_name
         FROM movements
         WHERE workspace_id = ?
         ORDER BY id DESC
@@ -1122,7 +1324,7 @@ def db_delete_movement_by_id(
     cur = conn.cursor()
     row = cur.execute(
         """
-        SELECT id, op_date, op_type, item_name, quantity, unit, category, comment, actor_name, actor_tg_id
+        SELECT id, op_date, op_type, item_name, quantity, unit, category, cost_price, retail_price, comment, actor_name, actor_tg_id
         FROM movements
         WHERE id = ? AND workspace_id = ?
         """,
@@ -1142,9 +1344,9 @@ def db_delete_movement_by_id(
         """
         INSERT INTO cancelled_movements (
             orig_movement_id, workspace_id, op_date, op_type, item_name, quantity,
-            unit, category, comment, actor_name, actor_tg_id, cancelled_by_tg_id, cancelled_at
+            unit, category, cost_price, retail_price, comment, actor_name, actor_tg_id, cancelled_by_tg_id, cancelled_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             int(row["id"]),
@@ -1155,6 +1357,8 @@ def db_delete_movement_by_id(
             float(row["quantity"]),
             row["unit"],
             row["category"],
+            float(row["cost_price"] or 0.0),
+            float(row["retail_price"] or 0.0),
             row["comment"],
             row["actor_name"],
             int(row["actor_tg_id"]),
@@ -1176,16 +1380,38 @@ async def notify_admins(text: str):
             logging.warning(f"Не удалось отправить уведомление админу {admin_id}: {e}")
 
 
+def format_price_val(val: float) -> str:
+    return f"{float(val or 0.0):,.2f}".replace(",", " ").replace(".00", "")
+
+
 def format_actor_public(actor_name: str, chat: types.Chat) -> str:
     clean_name = esc(actor_name or "Пользователь")
     chat_info = f" в группе «{esc(chat.title)}»" if chat.type in ("group", "supergroup") else ""
     return f"{clean_name}{chat_info}"
 
 
-def format_movements_lines(rows: list[sqlite3.Row], chat: types.Chat, is_admin: bool) -> list[str]:
+def format_movements_lines(
+    rows: list[sqlite3.Row],
+    chat: types.Chat,
+    is_admin: bool,
+    pricing_enabled: bool = False,
+) -> list[str]:
     lines: list[str] = []
     for r in rows:
         sign = "➕" if r["op_type"] == "Приход" else "➖"
+        qty = float(r["quantity"])
+        cost_p = float(r["cost_price"] or 0.0) if "cost_price" in r.keys() else 0.0
+        retail_p = float(r["retail_price"] or 0.0) if "retail_price" in r.keys() else 0.0
+
+        price_part = ""
+        if pricing_enabled and (cost_p > 0 or retail_p > 0):
+            price_bits = []
+            if cost_p > 0:
+                price_bits.append(f"себ. {format_price_val(cost_p)} (сумма {format_price_val(cost_p * qty)})")
+            if retail_p > 0:
+                price_bits.append(f"розн. {format_price_val(retail_p)} (сумма {format_price_val(retail_p * qty)})")
+            price_part = f" [{esc(', '.join(price_bits))}]"
+
         extra = []
         if r["actor_name"]:
             actor_text = (
@@ -1199,23 +1425,51 @@ def format_movements_lines(rows: list[sqlite3.Row], chat: types.Chat, is_admin: 
         extra_str = f" — {', '.join(extra)}" if extra else ""
         unit_str = f" {esc(r['unit'])}" if r["unit"] else ""
         lines.append(
-            f"{sign} <code>{esc(r['op_date'])}</code> <b>{esc(r['item_name'])}</b>: {float(r['quantity']):g}{unit_str}{extra_str}"
+            f"{sign} <code>{esc(r['op_date'])}</code> <b>{esc(r['item_name'])}</b>: {qty:g}{unit_str}{price_part}{extra_str}"
         )
     return lines
 
 
-def format_stock_lines(ws_title: str, stock_list: list[dict], heading: Optional[str] = None) -> str:
+def format_stock_lines(
+    ws_title: str,
+    stock_list: list[dict],
+    heading: Optional[str] = None,
+    pricing_enabled: bool = False,
+) -> str:
     title_line = heading or f"📦 <b>Текущие остатки («{esc(ws_title)}»):</b>"
     lines = [title_line, ""]
+    total_cost_sum = 0.0
+    total_retail_sum = 0.0
+
     for item in stock_list:
         unit_str = f" {esc(item['unit'])}" if item["unit"] else ""
-        if item["balance"] < 0:
+        bal = float(item["balance"])
+        if bal < 0:
             mark = "🔴 "
-        elif item["balance"] == 0:
+        elif bal == 0:
             mark = "🟡 "
         else:
             mark = "• "
-        lines.append(f"{mark}<b>{esc(item['name'])}</b>: {item['balance']:g}{unit_str}")
+
+        line = f"{mark}<b>{esc(item['name'])}</b>: {bal:g}{unit_str}"
+        if pricing_enabled:
+            c_price = float(item.get("cost_price") or 0.0)
+            r_price = float(item.get("retail_price") or 0.0)
+            c_sum = bal * c_price
+            r_sum = bal * r_price
+            total_cost_sum += c_sum
+            total_retail_sum += r_sum
+            line += (
+                f"\n    <i>Себ.: {format_price_val(c_price)} (сумма: {format_price_val(c_sum)}) · "
+                f"Розн.: {format_price_val(r_price)} (сумма: {format_price_val(r_sum)})</i>"
+            )
+        lines.append(line)
+
+    if pricing_enabled:
+        lines.append("")
+        lines.append(f"💰 <b>Итого по себестоимости:</b> {format_price_val(total_cost_sum)}")
+        lines.append(f"🏷 <b>Итого по рознице:</b> {format_price_val(total_retail_sum)}")
+
     return "\n".join(lines)
 
 
@@ -1224,6 +1478,16 @@ def parse_number(raw: str) -> Optional[float]:
         return float(raw.replace(",", ".").replace(" ", "").strip())
     except ValueError:
         return None
+
+
+def parse_optional_price(raw: str) -> tuple[bool, Optional[float]]:
+    s = (raw or "").strip()
+    if s in ("", "-", "—", "0", "0.0", "0,0"):
+        return True, 0.0
+    val = parse_number(s)
+    if val is None or val < 0:
+        return False, None
+    return True, val
 
 
 def parse_op_type(raw: str) -> Optional[str]:
@@ -1300,6 +1564,8 @@ def parse_uploaded_movements_file(file_bytes: bytes, filename: str) -> tuple[lis
         "quantity": 3,
         "category": 4,
         "unit": 5,
+        "cost_price": -1,
+        "retail_price": -1,
         "comment": 6,
     }
     start_idx = 0
@@ -1315,6 +1581,10 @@ def parse_uploaded_movements_file(file_bytes: bytes, filename: str) -> tuple[lis
             matched_key = "op_type"
         elif any(k in h for k in ("наимен", "назван", "позиц", "товар", "номенкл", "item")):
             matched_key = "name"
+        elif any(k in h for k in ("себестоим", "закуп", "cost")):
+            matched_key = "cost_price"
+        elif any(k in h for k in ("рознич", "цена", "retail", "price")):
+            matched_key = "retail_price"
         elif any(k in h for k in ("количест", "кол-во", "колво", "qty", "остат", "сумма")):
             matched_key = "quantity"
         elif any(k in h for k in ("категор", "групп", "category")):
@@ -1372,6 +1642,26 @@ def parse_uploaded_movements_file(file_bytes: bytes, filename: str) -> tuple[lis
             )
             continue
 
+        cost_price: Optional[float] = None
+        if col_map.get("cost_price", -1) >= 0:
+            c_raw = get_col("cost_price")
+            if c_raw not in ("", "-", "—"):
+                c_val = parse_number(c_raw)
+                if c_val is None or c_val < 0:
+                    errors.append(f"Строка {line_num} («{esc(name)}»): некорректная себестоимость «{esc(c_raw)}»")
+                    continue
+                cost_price = c_val
+
+        retail_price: Optional[float] = None
+        if col_map.get("retail_price", -1) >= 0:
+            r_raw = get_col("retail_price")
+            if r_raw not in ("", "-", "—"):
+                r_val = parse_number(r_raw)
+                if r_val is None or r_val < 0:
+                    errors.append(f"Строка {line_num} («{esc(name)}»): некорректная розничная цена «{esc(r_raw)}»")
+                    continue
+                retail_price = r_val
+
         category = " ".join(get_col("category", "").split())
         unit = get_col("unit", "").strip()
         comment_raw = get_col("comment", "").strip()
@@ -1386,6 +1676,8 @@ def parse_uploaded_movements_file(file_bytes: bytes, filename: str) -> tuple[lis
                 "quantity": qty,
                 "category": category,
                 "unit": unit,
+                "cost_price": cost_price,
+                "retail_price": retail_price,
                 "comment": comment,
             }
         )
@@ -1401,22 +1693,37 @@ def parse_uploaded_stock_file(file_bytes: bytes, filename: str) -> tuple[list[di
     errors: list[str] = []
     parsed_rows: list[dict] = []
 
-    col_map = {"category": 0, "name": 1, "qty": 2, "unit": 3}
+    col_map = {
+        "category": 0,
+        "name": 1,
+        "qty": 2,
+        "unit": 3,
+        "cost_price": -1,
+        "retail_price": -1,
+    }
     start_idx = 0
     first_lower = [c.lower() for c in raw_table[0]]
     header_hits = 0
+    used_keys: set[str] = set()
+
     for idx, h in enumerate(first_lower):
+        matched_key = None
         if any(k in h for k in ("категор", "групп")):
-            col_map["category"] = idx
-            header_hits += 1
+            matched_key = "category"
         elif any(k in h for k in ("наимен", "назван", "позиц", "товар", "номенкл")):
-            col_map["name"] = idx
-            header_hits += 1
+            matched_key = "name"
+        elif any(k in h for k in ("себестоим", "закуп", "cost")):
+            matched_key = "cost_price"
+        elif any(k in h for k in ("рознич", "цена", "retail", "price")):
+            matched_key = "retail_price"
         elif any(k in h for k in ("остат", "количест", "кол-во", "колво", "qty", "баланс")):
-            col_map["qty"] = idx
-            header_hits += 1
+            matched_key = "qty"
         elif any(k in h for k in ("ед.", "един", "unit", "измер")):
-            col_map["unit"] = idx
+            matched_key = "unit"
+
+        if matched_key and matched_key not in used_keys:
+            col_map[matched_key] = idx
+            used_keys.add(matched_key)
             header_hits += 1
 
     if header_hits >= 2:
@@ -1428,8 +1735,8 @@ def parse_uploaded_stock_file(file_bytes: bytes, filename: str) -> tuple[list[di
             continue
 
         def get_col(key: str, default: str = "") -> str:
-            i = col_map[key]
-            return row[i].strip() if i < len(row) else default
+            i = col_map.get(key, -1)
+            return row[i].strip() if 0 <= i < len(row) else default
 
         name = " ".join(get_col("name").split())
         if not name:
@@ -1441,76 +1748,215 @@ def parse_uploaded_stock_file(file_bytes: bytes, filename: str) -> tuple[list[di
             errors.append(f"Строка {line_num} («{esc(name)}»): некорректное количество «{esc(qty_raw)}»")
             continue
 
+        cost_price: Optional[float] = None
+        if col_map.get("cost_price", -1) >= 0:
+            c_raw = get_col("cost_price")
+            if c_raw not in ("", "-", "—"):
+                c_val = parse_number(c_raw)
+                if c_val is None or c_val < 0:
+                    errors.append(f"Строка {line_num} («{esc(name)}»): некорректная себестоимость «{esc(c_raw)}»")
+                    continue
+                cost_price = c_val
+
+        retail_price: Optional[float] = None
+        if col_map.get("retail_price", -1) >= 0:
+            r_raw = get_col("retail_price")
+            if r_raw not in ("", "-", "—"):
+                r_val = parse_number(r_raw)
+                if r_val is None or r_val < 0:
+                    errors.append(f"Строка {line_num} («{esc(name)}»): некорректная розничная цена «{esc(r_raw)}»")
+                    continue
+                retail_price = r_val
+
         category = " ".join(get_col("category", "Основное").split()) or "Основное"
         unit = get_col("unit", "шт").strip() or "шт"
-        parsed_rows.append({"category": category, "name": name, "qty": qty, "unit": unit})
+        parsed_rows.append(
+            {
+                "category": category,
+                "name": name,
+                "qty": qty,
+                "unit": unit,
+                "cost_price": cost_price,
+                "retail_price": retail_price,
+            }
+        )
 
     return parsed_rows, errors
 
 
-def build_stock_xlsx_bytes(ws_title: str, stock_list: list[dict], movements: list[sqlite3.Row]) -> bytes:
+def build_stock_xlsx_bytes(
+    ws_title: str,
+    stock_list: list[dict],
+    movements: list[sqlite3.Row],
+    pricing_enabled: bool = False,
+) -> bytes:
     wb = openpyxl.Workbook()
     sheet = wb.active
     sheet.title = "Остатки"
 
     sheet.append(["Склад", ws_title])
+    sheet.append(["Учёт цен", "Включён" if pricing_enabled else "Выключен"])
     sheet.append(["Дата выгрузки", datetime.now().strftime("%d.%m.%Y %H:%M")])
     sheet.append([])
-    sheet.append(["Категория", "Наименование", "Остаток", "Ед. измерения"])
+
+    if pricing_enabled:
+        sheet.append([
+            "Категория",
+            "Наименование",
+            "Остаток",
+            "Ед. измерения",
+            "Себестоимость",
+            "Сумма по себестоимости",
+            "Розничная цена",
+            "Сумма по рознице",
+        ])
+    else:
+        sheet.append(["Категория", "Наименование", "Остаток", "Ед. измерения"])
 
     zero_fill = PatternFill(start_color="FFF2CC", end_color="FFF2CC", fill_type="solid")
     neg_fill = PatternFill(start_color="FCE4D6", end_color="FCE4D6", fill_type="solid")
 
-    for row_idx, item in enumerate(stock_list, start=5):
-        sheet.append([item["category"], item["name"], item["balance"], item["unit"]])
-        if item["balance"] < 0:
-            for col_i in range(1, 5):
+    total_cost = 0.0
+    total_retail = 0.0
+
+    for row_idx, item in enumerate(stock_list, start=6):
+        bal = float(item["balance"])
+        if pricing_enabled:
+            c_price = float(item.get("cost_price") or 0.0)
+            r_price = float(item.get("retail_price") or 0.0)
+            c_sum = bal * c_price
+            r_sum = bal * r_price
+            total_cost += c_sum
+            total_retail += r_sum
+            sheet.append([item["category"], item["name"], bal, item["unit"], c_price, c_sum, r_price, r_sum])
+            max_col = 8
+        else:
+            sheet.append([item["category"], item["name"], bal, item["unit"]])
+            max_col = 4
+
+        if bal < 0:
+            for col_i in range(1, max_col + 1):
                 sheet.cell(row=row_idx, column=col_i).fill = neg_fill
-        elif item["balance"] == 0:
-            for col_i in range(1, 5):
+        elif bal == 0:
+            for col_i in range(1, max_col + 1):
                 sheet.cell(row=row_idx, column=col_i).fill = zero_fill
+
+    if pricing_enabled:
+        sheet.append(["", "Итого", "", "", "", total_cost, "", total_retail])
 
     sheet.column_dimensions["A"].width = 22
     sheet.column_dimensions["B"].width = 34
     sheet.column_dimensions["C"].width = 14
     sheet.column_dimensions["D"].width = 16
+    if pricing_enabled:
+        sheet.column_dimensions["E"].width = 16
+        sheet.column_dimensions["F"].width = 22
+        sheet.column_dimensions["G"].width = 16
+        sheet.column_dimensions["H"].width = 20
 
     ops_sheet = wb.create_sheet(title="Операции")
-    ops_sheet.append(["Дата", "Тип", "Категория", "Наименование", "Количество", "Ед. измерения", "Комментарий", "Кто"])
-    for m in movements:
+    if pricing_enabled:
         ops_sheet.append([
-            m["op_date"],
-            m["op_type"],
-            m["category"],
-            m["item_name"],
-            float(m["quantity"]),
-            m["unit"],
-            m["comment"],
-            m["actor_name"],
+            "Дата",
+            "Тип",
+            "Категория",
+            "Наименование",
+            "Количество",
+            "Ед. измерения",
+            "Себестоимость",
+            "Сумма себестоимости",
+            "Розничная цена",
+            "Сумма розницы",
+            "Комментарий",
+            "Кто",
         ])
+        for m in movements:
+            q = float(m["quantity"])
+            cp = float(m["cost_price"] or 0.0) if "cost_price" in m.keys() else 0.0
+            rp = float(m["retail_price"] or 0.0) if "retail_price" in m.keys() else 0.0
+            ops_sheet.append([
+                m["op_date"],
+                m["op_type"],
+                m["category"],
+                m["item_name"],
+                q,
+                m["unit"],
+                cp,
+                q * cp,
+                rp,
+                q * rp,
+                m["comment"],
+                m["actor_name"],
+            ])
+        ops_sheet.column_dimensions["G"].width = 16
+        ops_sheet.column_dimensions["H"].width = 20
+        ops_sheet.column_dimensions["I"].width = 16
+        ops_sheet.column_dimensions["J"].width = 18
+        ops_sheet.column_dimensions["K"].width = 28
+        ops_sheet.column_dimensions["L"].width = 22
+    else:
+        ops_sheet.append(["Дата", "Тип", "Категория", "Наименование", "Количество", "Ед. измерения", "Комментарий", "Кто"])
+        for m in movements:
+            ops_sheet.append([
+                m["op_date"],
+                m["op_type"],
+                m["category"],
+                m["item_name"],
+                float(m["quantity"]),
+                m["unit"],
+                m["comment"],
+                m["actor_name"],
+            ])
+        ops_sheet.column_dimensions["G"].width = 28
+        ops_sheet.column_dimensions["H"].width = 22
+
     ops_sheet.column_dimensions["A"].width = 14
     ops_sheet.column_dimensions["B"].width = 12
     ops_sheet.column_dimensions["C"].width = 20
     ops_sheet.column_dimensions["D"].width = 32
     ops_sheet.column_dimensions["E"].width = 14
     ops_sheet.column_dimensions["F"].width = 14
-    ops_sheet.column_dimensions["G"].width = 28
-    ops_sheet.column_dimensions["H"].width = 22
 
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()
 
 
-def build_stock_csv_bytes(ws_title: str, stock_list: list[dict]) -> bytes:
+def build_stock_csv_bytes(ws_title: str, stock_list: list[dict], pricing_enabled: bool = False) -> bytes:
     sio = io.StringIO()
     writer = csv.writer(sio, delimiter=";")
     writer.writerow(["Склад", ws_title])
     writer.writerow(["Дата выгрузки", datetime.now().strftime("%d.%m.%Y %H:%M")])
     writer.writerow([])
-    writer.writerow(["Категория", "Наименование", "Остаток", "Ед. измерения"])
-    for item in stock_list:
-        writer.writerow([item["category"], item["name"], f"{item['balance']:g}", item["unit"]])
+    if pricing_enabled:
+        writer.writerow([
+            "Категория",
+            "Наименование",
+            "Остаток",
+            "Ед. измерения",
+            "Себестоимость",
+            "Сумма по себестоимости",
+            "Розничная цена",
+            "Сумма по рознице",
+        ])
+        for item in stock_list:
+            bal = float(item["balance"])
+            cp = float(item.get("cost_price") or 0.0)
+            rp = float(item.get("retail_price") or 0.0)
+            writer.writerow([
+                item["category"],
+                item["name"],
+                f"{bal:g}",
+                item["unit"],
+                f"{cp:g}",
+                f"{bal * cp:g}",
+                f"{rp:g}",
+                f"{bal * rp:g}",
+            ])
+    else:
+        writer.writerow(["Категория", "Наименование", "Остаток", "Ед. измерения"])
+        for item in stock_list:
+            writer.writerow([item["category"], item["name"], f"{item['balance']:g}", item["unit"]])
     return sio.getvalue().encode("utf-8-sig")
 
 
@@ -1533,7 +1979,11 @@ class OperationStates(StatesGroup):
     choosing_item = State()
     entering_new_item_name = State()
     entering_new_item_unit = State()
+    entering_new_item_cost = State()
+    entering_new_item_retail = State()
     entering_quantity = State()
+    entering_op_cost = State()
+    entering_op_retail = State()
     entering_comment = State()
     confirming = State()
 
@@ -1550,16 +2000,21 @@ class AddCatalogStates(StatesGroup):
     entering_name = State()
     entering_unit = State()
     entering_category = State()
+    entering_cost_price = State()
+    entering_retail_price = State()
 
 
 class EditCatalogStates(StatesGroup):
     entering_name = State()
     entering_unit = State()
     entering_category = State()
+    entering_cost_price = State()
+    entering_retail_price = State()
 
 
 class CreateWorkspaceStates(StatesGroup):
     entering_title = State()
+    choosing_pricing = State()
 
 
 class EditWorkspaceStates(StatesGroup):
@@ -1585,13 +2040,14 @@ def get_main_keyboard(has_workspace: bool) -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
-def get_menu_list_keyboard(has_workspace: bool, is_admin: bool) -> ReplyKeyboardMarkup:
+def get_menu_list_keyboard(has_workspace: bool, is_admin: bool, pricing_enabled: bool = False) -> ReplyKeyboardMarkup:
     rows: list[list[KeyboardButton]] = []
     if has_workspace:
+        price_btn_txt = "💰 Учёт цен: ВКЛ" if pricing_enabled else "💰 Учёт цен: ВЫКЛ"
         rows.append([KeyboardButton(text="📜 Последние операции"), KeyboardButton(text="🗑 Отменить операцию")])
         rows.append([KeyboardButton(text="📥 Загрузить приход/расход из Excel")])
         rows.append([KeyboardButton(text="📤 Загрузить остатки из Excel")])
-        rows.append([KeyboardButton(text="📥 Остатки в Excel")])
+        rows.append([KeyboardButton(text="📥 Остатки в Excel"), KeyboardButton(text=price_btn_txt)])
         rows.append([KeyboardButton(text="✏️ Редактировать позицию")])
         rows.append([KeyboardButton(text="✏️ Редактировать склад"), KeyboardButton(text="🔄 Сменить склад")])
         rows.append([KeyboardButton(text="👤 Участники склада"), KeyboardButton(text="👥 Пригласить сотрудника")])
@@ -1622,9 +2078,14 @@ async def send_with_fresh_keyboard(
     has_workspace: bool,
     is_admin: bool = False,
     in_menu: bool = False,
+    pricing_enabled: bool = False,
 ):
     kb = (
-        get_menu_list_keyboard(has_workspace=has_workspace, is_admin=is_admin)
+        get_menu_list_keyboard(
+            has_workspace=has_workspace,
+            is_admin=is_admin,
+            pricing_enabled=pricing_enabled,
+        )
         if in_menu
         else get_main_keyboard(has_workspace=has_workspace)
     )
@@ -1683,6 +2144,7 @@ async def cmd_start(message: types.Message, state: FSMContext, command: CommandO
                 message,
                 f"✅ Вы подключены к складу <b>«{esc(ws_info['title'])}»</b>!",
                 has_workspace=True,
+                pricing_enabled=bool(ws_info.get("pricing_enabled")),
             )
             if ws_info["owner_tg_id"] != user.id:
                 try:
@@ -1699,6 +2161,7 @@ async def cmd_start(message: types.Message, state: FSMContext, command: CommandO
                 message,
                 f"Вы уже состоите на складе <b>«{esc(ws_info['title'])}»</b> — он выбран активным.",
                 has_workspace=True,
+                pricing_enabled=bool(ws_info.get("pricing_enabled")),
             )
             return
 
@@ -1707,14 +2170,16 @@ async def cmd_start(message: types.Message, state: FSMContext, command: CommandO
             message,
             "⚠️ Ссылка приглашения недействительна или устарела. Попросите владельца склада отправить новую ссылку.",
             has_workspace=bool(active_ws),
+            pricing_enabled=bool(active_ws.get("pricing_enabled")) if active_ws else False,
         )
         return
 
     ws = db_get_active_workspace(user.id, is_admin=is_admin)
     if ws:
+        prices_state = "включён" if ws.get("pricing_enabled") else "выключен"
         text = (
             f"Складской учёт готов к работе.\n"
-            f"Активный склад: <b>«{esc(ws['title'])}»</b>\n"
+            f"Активный склад: <b>«{esc(ws['title'])}»</b> (учёт цен: <b>{prices_state}</b>)\n"
             f"Выберите действие:"
         )
     else:
@@ -1727,6 +2192,7 @@ async def cmd_start(message: types.Message, state: FSMContext, command: CommandO
         message,
         text,
         has_workspace=bool(ws),
+        pricing_enabled=bool(ws.get("pricing_enabled")) if ws else False,
     )
 
 
@@ -1744,6 +2210,7 @@ async def open_menu_buttons(message: types.Message, state: FSMContext):
         has_workspace=bool(ws),
         is_admin=is_admin,
         in_menu=True,
+        pricing_enabled=bool(ws.get("pricing_enabled")) if ws else False,
     )
 
 
@@ -1757,6 +2224,7 @@ async def back_to_main_keyboard(message: types.Message, state: FSMContext):
         message,
         "Главное меню:",
         has_workspace=bool(ws),
+        pricing_enabled=bool(ws.get("pricing_enabled")) if ws else False,
     )
 
 
@@ -1770,6 +2238,85 @@ async def cancel_operation_cb(callback: types.CallbackQuery, state: FSMContext):
         callback.message,
         "Главное меню:",
         has_workspace=bool(ws),
+        pricing_enabled=bool(ws.get("pricing_enabled")) if ws else False,
+    )
+    await callback.answer()
+
+
+# --- ПЕРЕКЛЮЧЕНИЕ УЧЁТА ЦЕН НА СКЛАДЕ ---
+@dp.message(F.text.startswith("💰 Учёт цен:"))
+async def toggle_workspace_pricing_btn(message: types.Message):
+    ws = await ensure_workspace(message)
+    if not ws:
+        return
+    user = message.from_user
+    is_admin = user.id in ADMIN_IDS
+    if not is_admin and user.id != ws["owner_tg_id"]:
+        await send_with_fresh_keyboard(
+            message,
+            "Менять настройку учёта цен может только владелец склада или администратор.",
+            has_workspace=True,
+            is_admin=is_admin,
+            in_menu=True,
+            pricing_enabled=bool(ws.get("pricing_enabled")),
+        )
+        return
+
+    cur_enabled = bool(ws.get("pricing_enabled"))
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Включить учёт цен (себестоимость и розница)",
+                    callback_data=f"setprice:{ws['id']}:1",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🚫 Выключить учёт цен (только остатки)",
+                    callback_data=f"setprice:{ws['id']}:0",
+                )
+            ],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")],
+        ]
+    )
+    state_label = "включён" if cur_enabled else "выключен"
+    await message.answer(
+        f"💰 <b>Учёт стоимости товара на складе «{esc(ws['title'])}»</b>\n"
+        f"Сейчас учёт цен: <b>{state_label}</b>.\n\n"
+        f"Нужны данные о стоимости товара (себестоимость и розничная цена) учитывать или нет?",
+        reply_markup=markup,
+    )
+
+
+@dp.callback_query(F.data.startswith("setprice:"))
+async def process_set_pricing_cb(callback: types.CallbackQuery):
+    _, ws_id_str, val_str = callback.data.split(":", 2)
+    ws_id = int(ws_id_str)
+    enabled = val_str == "1"
+    user = callback.from_user
+    is_admin = user.id in ADMIN_IDS
+
+    status, ws_title = db_set_workspace_pricing(ws_id, enabled, user.id, is_admin)
+    if status == "not_found":
+        await callback.message.edit_text("Склад не найден.")
+        await callback.answer()
+        return
+    if status == "forbidden":
+        await callback.answer("Недостаточно прав", show_alert=True)
+        return
+
+    mode_text = "включён (себестоимость и розничная цена)" if enabled else "выключен (только остатки)"
+    await callback.message.edit_text(
+        f"✅ На складе <b>«{esc(ws_title)}»</b> учёт цен <b>{mode_text}</b>."
+    )
+    await send_with_fresh_keyboard(
+        callback.message,
+        "Выберите действие:",
+        has_workspace=True,
+        is_admin=is_admin,
+        in_menu=True,
+        pricing_enabled=enabled,
     )
     await callback.answer()
 
@@ -1817,6 +2364,7 @@ async def process_feedback_message(message: types.Message, state: FSMContext):
         message,
         "✅ <b>Спасибо!</b> Ваше сообщение отправлено администратору.",
         has_workspace=bool(ws),
+        pricing_enabled=bool(ws.get("pricing_enabled")) if ws else False,
     )
 
 
@@ -1904,16 +2452,43 @@ async def process_create_workspace_title(message: types.Message, state: FSMConte
         await message.answer("Название не может быть пустым. Введите название склада:", reply_markup=get_cancel_keyboard())
         return
 
-    user = message.from_user
+    await state.update_data(new_ws_title=title)
+    await state.set_state(CreateWorkspaceStates.choosing_pricing)
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="💰 Да, учитывать цены (себестоимость и розница)", callback_data="new_ws_price:1")],
+            [InlineKeyboardButton(text="📦 Нет, только остатки без цен", callback_data="new_ws_price:0")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")],
+        ]
+    )
+    await message.answer(
+        f"Склад: <b>«{esc(title)}»</b>\n\n"
+        f"Нужны данные о стоимости товара (себестоимость и розничная цена) учитывать или нет?",
+        reply_markup=markup,
+    )
+
+
+@dp.callback_query(CreateWorkspaceStates.choosing_pricing, F.data.startswith("new_ws_price:"))
+async def process_create_workspace_pricing(callback: types.CallbackQuery, state: FSMContext):
+    pricing_enabled = callback.data.split(":", 1)[1] == "1"
+    data = await state.get_data()
+    title = data.get("new_ws_title") or "Новый склад"
+    user = callback.from_user
     await db_upsert_user(user.id, user.username, user.full_name or "")
-    db_create_and_bind_workspace(user.id, title)
+    db_create_and_bind_workspace(user.id, title, pricing_enabled=pricing_enabled)
     await state.clear()
 
-    await send_with_fresh_keyboard(
-        message,
-        f"✅ Склад <b>«{esc(title)}»</b> создан и выбран активным!",
-        has_workspace=True,
+    mode_str = "с учётом цен (себестоимость и розница)" if pricing_enabled else "без цен (только остатки)"
+    await callback.message.edit_text(
+        f"✅ Склад <b>«{esc(title)}»</b> создан ({esc(mode_str)}) и выбран активным!"
     )
+    await send_with_fresh_keyboard(
+        callback.message,
+        "Главное меню:",
+        has_workspace=True,
+        pricing_enabled=pricing_enabled,
+    )
+    await callback.answer()
 
 
 @dp.message(F.text == "✏️ Редактировать склад")
@@ -1928,11 +2503,12 @@ async def msg_edit_workspace(message: types.Message, state: FSMContext):
             message,
             "Редактировать название склада может только его владелец или администратор.",
             has_workspace=True,
+            pricing_enabled=bool(ws.get("pricing_enabled")),
         )
         return
 
     await state.clear()
-    await state.update_data(target_ws_id=ws["id"], old_title=ws["title"])
+    await state.update_data(target_ws_id=ws["id"], old_title=ws["title"], pricing_enabled=bool(ws.get("pricing_enabled")))
     await state.set_state(EditWorkspaceStates.entering_title)
     await message.answer(
         f"Текущее название склада: <b>«{esc(ws['title'])}»</b>\nВведите <b>новое название склада</b>:",
@@ -1949,6 +2525,7 @@ async def process_edit_workspace_title(message: types.Message, state: FSMContext
 
     data = await state.get_data()
     ws_id = int(data["target_ws_id"])
+    pricing_enabled = bool(data.get("pricing_enabled"))
     user = message.from_user
     is_admin = user.id in ADMIN_IDS
 
@@ -1956,16 +2533,17 @@ async def process_edit_workspace_title(message: types.Message, state: FSMContext
     await state.clear()
 
     if status == "not_found":
-        await send_with_fresh_keyboard(message, "Склад не найден.", has_workspace=True)
+        await send_with_fresh_keyboard(message, "Склад не найден.", has_workspace=True, pricing_enabled=pricing_enabled)
         return
     if status == "forbidden":
-        await send_with_fresh_keyboard(message, "Недостаточно прав для редактирования склада.", has_workspace=True)
+        await send_with_fresh_keyboard(message, "Недостаточно прав для редактирования склада.", has_workspace=True, pricing_enabled=pricing_enabled)
         return
 
     await send_with_fresh_keyboard(
         message,
         f"✅ Название склада изменено: <b>«{esc(old_title)}»</b> → <b>«{esc(new_title)}»</b>.",
         has_workspace=True,
+        pricing_enabled=pricing_enabled,
     )
 
 
@@ -1981,6 +2559,7 @@ async def request_delete_workspace(message: types.Message):
             message,
             "Удалить склад может только его владелец или администратор.",
             has_workspace=True,
+            pricing_enabled=bool(ws.get("pricing_enabled")),
         )
         return
 
@@ -2071,10 +2650,11 @@ async def switch_user_workspace_menu(message: types.Message):
     for ws in workspaces:
         marker = "✅ " if ws["id"] == active_id else ""
         role_label = "Создал сам" if ws["role"] == "owner" else "Подключили к складу"
+        price_tag = " · с ценами" if ws.get("pricing_enabled") else ""
         buttons.append(
             [
                 InlineKeyboardButton(
-                    text=f"{marker}{ws['title']} ({role_label})",
+                    text=f"{marker}{ws['title']} ({role_label}{price_tag})",
                     callback_data=f"myws:{ws['id']}",
                 )
             ]
@@ -2097,6 +2677,7 @@ async def process_switch_my_workspace(callback: types.CallbackQuery):
     if db_set_active_workspace(user.id, ws_id, is_admin=is_admin):
         ws = db_get_active_workspace(user.id, is_admin=is_admin)
         title = ws["title"] if ws else "Склад"
+        pricing_enabled = bool(ws.get("pricing_enabled")) if ws else False
         await callback.message.edit_text(
             f"✅ Активный склад изменён на <b>«{esc(title)}»</b>.",
         )
@@ -2104,6 +2685,7 @@ async def process_switch_my_workspace(callback: types.CallbackQuery):
             callback.message,
             "Главное меню:",
             has_workspace=True,
+            pricing_enabled=pricing_enabled,
         )
     else:
         await callback.message.edit_text("Не удалось переключиться на этот склад.")
@@ -2120,8 +2702,10 @@ async def my_workspace_info(message: types.Message):
     all_ws = db_get_user_workspaces(user.id)
     own_count = sum(1 for x in all_ws if x["role"] == "owner")
     linked_count = sum(1 for x in all_ws if x["role"] != "owner")
+    pricing_enabled = bool(ws.get("pricing_enabled"))
     lines = [
         f"📦 <b>Активный склад:</b> «{esc(ws['title'])}»",
+        f"• Учёт цен: <b>{'Включён (себестоимость и розница)' if pricing_enabled else 'Выключен (только остатки)'}</b>",
         f"• Доступно складов: {len(all_ws)} (создано вами: {own_count}, подключили к складу: {linked_count})",
         "• Подключить сотрудника: нажмите <b>«📋 Меню»</b> → <b>«👥 Пригласить сотрудника»</b> и отправьте ему готовую ссылку.",
     ]
@@ -2133,6 +2717,7 @@ async def my_workspace_info(message: types.Message):
         message,
         "\n".join(lines),
         has_workspace=True,
+        pricing_enabled=pricing_enabled,
     )
 
 
@@ -2166,6 +2751,7 @@ async def show_workspace_members(message: types.Message):
         message,
         "\n".join(lines),
         has_workspace=True,
+        pricing_enabled=bool(ws.get("pricing_enabled")),
     )
 
 
@@ -2180,6 +2766,7 @@ async def send_workspace_invite_link(message: types.Message, state: FSMContext):
             message,
             "Создавать ссылки для приглашения может только владелец склада или администратор.",
             has_workspace=True,
+            pricing_enabled=bool(ws.get("pricing_enabled")),
         )
         return
 
@@ -2218,6 +2805,7 @@ async def start_unlink_user_ui(message: types.Message):
             message,
             "Отвязывать сотрудников может только владелец склада или администратор.",
             has_workspace=True,
+            pricing_enabled=bool(ws.get("pricing_enabled")),
         )
         return
 
@@ -2243,6 +2831,7 @@ async def start_unlink_user_ui(message: types.Message):
             message,
             f"На складе <b>«{esc(ws['title'])}»</b> нет сотрудников для отвязки.",
             has_workspace=True,
+            pricing_enabled=bool(ws.get("pricing_enabled")),
         )
         return
 
@@ -2286,6 +2875,7 @@ async def process_unlink_member(callback: types.CallbackQuery):
         callback.message,
         "Главное меню:",
         has_workspace=True,
+        pricing_enabled=bool(ws.get("pricing_enabled")),
     )
     await callback.answer()
 
@@ -2326,6 +2916,7 @@ async def process_unlink_pending(callback: types.CallbackQuery):
         callback.message,
         "Главное меню:",
         has_workspace=True,
+        pricing_enabled=bool(ws.get("pricing_enabled")),
     )
     await callback.answer()
 
@@ -2342,8 +2933,9 @@ async def admin_list_workspaces(message: types.Message):
     lines = [f"👑 <b>Все склады (Админ)</b> · сборка <code>{esc(BOT_VERSION)}</code>:\n"]
     buttons = []
     for r in rows[:20]:
+        p_tag = " · цены ВКЛ" if r["pricing_enabled"] else ""
         lines.append(
-            f"• <b>{esc(r['title'])}</b> · владелец <code>{r['owner_tg_id']}</code> · "
+            f"• <b>{esc(r['title'])}</b>{p_tag} · владелец <code>{r['owner_tg_id']}</code> · "
             f"участников: <code>{r['users_count']}</code> · операций: <code>{r['ops_count']}</code>"
         )
         buttons.append(
@@ -2367,6 +2959,7 @@ async def admin_switch_workspace(callback: types.CallbackQuery):
     if db_set_active_workspace(callback.from_user.id, ws_id, is_admin=True):
         ws = db_get_active_workspace(callback.from_user.id, is_admin=True)
         title = ws["title"] if ws else "Склад"
+        pricing_enabled = bool(ws.get("pricing_enabled")) if ws else False
         await callback.message.edit_text(
             f"✅ Вы переключились на склад <b>«{esc(title)}»</b>.",
         )
@@ -2374,6 +2967,7 @@ async def admin_switch_workspace(callback: types.CallbackQuery):
             callback.message,
             "Главное меню:",
             has_workspace=True,
+            pricing_enabled=pricing_enabled,
         )
     else:
         await callback.message.edit_text("Склад не найден.")
@@ -2386,14 +2980,24 @@ async def start_import_movements_file(message: types.Message, state: FSMContext)
     ws = await ensure_workspace(message)
     if not ws:
         return
+    pricing_enabled = bool(ws.get("pricing_enabled"))
     await state.clear()
-    await state.update_data(workspace_id=ws["id"], workspace_title=ws["title"])
+    await state.update_data(
+        workspace_id=ws["id"],
+        workspace_title=ws["title"],
+        pricing_enabled=pricing_enabled,
+    )
     await state.set_state(ImportMovementsStates.waiting_file)
+    price_hint = (
+        "\n• Опциональные колонки цен: <b>Себестоимость</b> и <b>Розничная цена</b>."
+        if pricing_enabled
+        else ""
+    )
     await message.answer(
         f"📥 <b>Загрузка прихода и расхода на склад «{esc(ws['title'])}»</b>\n\n"
         f"Отправьте файл <code>.xlsx</code> (или <code>.csv</code>) с операциями.\n"
         f"Колонки по заголовкам: <b>Дата | Тип | Наименование | Количество | Категория | Ед. измерения | Комментарий</b> "
-        f"(либо в этом порядке без шапки).\n"
+        f"(либо в этом порядке без шапки).{price_hint}\n"
         f"• <b>Тип</b>: <code>Приход</code> или <code>Расход</code>.\n"
         f"• <b>Дата</b>: <code>ДД.ММ.ГГГГ</code> (если пусто — поставится сегодня).\n"
         f"• Для <b>Прихода</b> новая позиция добавится в справочник автоматически; для <b>Расхода</b> позиция уже должна быть в справочнике.",
@@ -2415,6 +3019,7 @@ async def process_import_movements_file(message: types.Message, state: FSMContex
     data = await state.get_data()
     ws_id = int(data["workspace_id"])
     ws_title = data["workspace_title"]
+    pricing_enabled = bool(data.get("pricing_enabled"))
     user = message.from_user
     actor_name = user.full_name or (f"@{user.username}" if user.username else "Пользователь")
 
@@ -2440,6 +3045,7 @@ async def process_import_movements_file(message: types.Message, state: FSMContex
             message,
             f"❌ <b>Ни одна операция не загружена на склад «{esc(ws_title)}».</b>\n\n{err_txt}",
             has_workspace=True,
+            pricing_enabled=pricing_enabled,
         )
         return
 
@@ -2458,6 +3064,7 @@ async def process_import_movements_file(message: types.Message, state: FSMContex
         message,
         "\n".join(lines),
         has_workspace=True,
+        pricing_enabled=pricing_enabled,
     )
 
 
@@ -2474,14 +3081,24 @@ async def start_import_stock_file(message: types.Message, state: FSMContext):
     ws = await ensure_workspace(message)
     if not ws:
         return
+    pricing_enabled = bool(ws.get("pricing_enabled"))
     await state.clear()
-    await state.update_data(workspace_id=ws["id"], workspace_title=ws["title"])
+    await state.update_data(
+        workspace_id=ws["id"],
+        workspace_title=ws["title"],
+        pricing_enabled=pricing_enabled,
+    )
     await state.set_state(ImportStockStates.waiting_file)
+    price_hint = (
+        "\n• Можно добавить колонки <b>Себестоимость</b> и <b>Розничная цена</b>."
+        if pricing_enabled
+        else ""
+    )
     await message.answer(
         f"📤 <b>Загрузка остатков на склад «{esc(ws['title'])}»</b>\n\n"
         f"Отправьте файл <code>.xlsx</code> (или <code>.csv</code>) со списком позиций.\n"
         f"Колонки могут называться: <b>Категория | Наименование | Остаток | Ед. измерения</b> "
-        f"(либо идти в этом порядке без шапки).\n"
+        f"(либо идти в этом порядке без шапки).{price_hint}\n"
         f"• Новые позиции добавятся в справочник и получат стартовый остаток.\n"
         f"• Существующие позиции выровняются до указанного в файле остатка.",
         reply_markup=get_cancel_keyboard(),
@@ -2502,6 +3119,7 @@ async def process_import_stock_file(message: types.Message, state: FSMContext):
     data = await state.get_data()
     ws_id = int(data["workspace_id"])
     ws_title = data["workspace_title"]
+    pricing_enabled = bool(data.get("pricing_enabled"))
     user = message.from_user
     actor_name = user.full_name or (f"@{user.username}" if user.username else "Пользователь")
 
@@ -2537,6 +3155,7 @@ async def process_import_stock_file(message: types.Message, state: FSMContext):
         message,
         "\n".join(lines),
         has_workspace=True,
+        pricing_enabled=pricing_enabled,
     )
 
 
@@ -2555,7 +3174,11 @@ async def start_add_catalog_item(message: types.Message, state: FSMContext):
     if not ws:
         return
     await state.clear()
-    await state.update_data(workspace_id=ws["id"], workspace_title=ws["title"])
+    await state.update_data(
+        workspace_id=ws["id"],
+        workspace_title=ws["title"],
+        pricing_enabled=bool(ws.get("pricing_enabled")),
+    )
     await state.set_state(AddCatalogStates.entering_name)
     await message.answer(
         "Введите <b>наименование</b> новой позиции:",
@@ -2636,9 +3259,104 @@ async def process_unit_text(message: types.Message, state: FSMContext):
     await ask_for_category(message, state, unit, edit=False)
 
 
-async def save_catalog_item(message_or_call, state: FSMContext, category: str):
+async def _after_category_in_add_catalog(message_or_call, state: FSMContext, cat_clean: str):
+    await state.update_data(new_category=cat_clean)
+    data = await state.get_data()
+    pricing_enabled = bool(data.get("pricing_enabled"))
+    if not pricing_enabled:
+        await save_catalog_item(message_or_call, state, cat_clean, cost_price=0.0, retail_price=0.0)
+        return
+
+    await state.set_state(AddCatalogStates.entering_cost_price)
+    skip_markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Пропустить (0)", callback_data="addcat_cost_skip")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")],
+        ]
+    )
+    msg = (
+        f"Категория: <b>{esc(cat_clean)}</b>\n"
+        f"Введите <b>себестоимость</b> за единицу товара (числом) или нажмите кнопку:"
+    )
+    if isinstance(message_or_call, types.CallbackQuery):
+        await message_or_call.message.edit_text(msg, reply_markup=skip_markup)
+        await message_or_call.answer()
+    else:
+        await message_or_call.answer(msg, reply_markup=skip_markup)
+
+
+@dp.callback_query(AddCatalogStates.entering_cost_price, F.data == "addcat_cost_skip")
+async def addcat_cost_skip_cb(callback: types.CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await _ask_addcat_retail(callback.message, state, 0.0, edit=True)
+
+
+@dp.message(AddCatalogStates.entering_cost_price)
+async def addcat_cost_text(message: types.Message, state: FSMContext):
+    ok, val = parse_optional_price(message.text or "")
+    if not ok or val is None:
+        await message.answer("Введите корректную себестоимость (неотрицательное число):", reply_markup=get_cancel_keyboard())
+        return
+    await _ask_addcat_retail(message, state, val, edit=False)
+
+
+async def _ask_addcat_retail(target_message: types.Message, state: FSMContext, cost_price: float, edit: bool = False):
+    await state.update_data(new_cost_price=cost_price)
+    await state.set_state(AddCatalogStates.entering_retail_price)
+    skip_markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Пропустить (0)", callback_data="addcat_retail_skip")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")],
+        ]
+    )
+    msg = (
+        f"Себестоимость: <b>{format_price_val(cost_price)}</b>\n"
+        f"Введите <b>розничную цену</b> за единицу товара (числом) или нажмите кнопку:"
+    )
+    if edit:
+        await target_message.edit_text(msg, reply_markup=skip_markup)
+    else:
+        await target_message.answer(msg, reply_markup=skip_markup)
+
+
+@dp.callback_query(AddCatalogStates.entering_retail_price, F.data == "addcat_retail_skip")
+async def addcat_retail_skip_cb(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await save_catalog_item(
+        callback,
+        state,
+        data["new_category"],
+        cost_price=float(data.get("new_cost_price") or 0.0),
+        retail_price=0.0,
+    )
+
+
+@dp.message(AddCatalogStates.entering_retail_price)
+async def addcat_retail_text(message: types.Message, state: FSMContext):
+    ok, val = parse_optional_price(message.text or "")
+    if not ok or val is None:
+        await message.answer("Введите корректную розничную цену (неотрицательное число):", reply_markup=get_cancel_keyboard())
+        return
+    data = await state.get_data()
+    await save_catalog_item(
+        message,
+        state,
+        data["new_category"],
+        cost_price=float(data.get("new_cost_price") or 0.0),
+        retail_price=val,
+    )
+
+
+async def save_catalog_item(
+    message_or_call,
+    state: FSMContext,
+    category: str,
+    cost_price: float = 0.0,
+    retail_price: float = 0.0,
+):
     data = await state.get_data()
     ws_id = int(data["workspace_id"])
+    pricing_enabled = bool(data.get("pricing_enabled"))
     name = data["new_name"]
     unit = data["new_unit"]
     cat_clean = " ".join((category or "").strip().split())
@@ -2651,23 +3369,31 @@ async def save_catalog_item(message_or_call, state: FSMContext, category: str):
             await message_or_call.answer(msg, reply_markup=get_cancel_keyboard())
         return
     try:
-        db_add_catalog_item(ws_id, name, unit, cat_clean)
+        db_add_catalog_item(ws_id, name, unit, cat_clean, cost_price=cost_price, retail_price=retail_price)
+        price_lines = ""
+        if pricing_enabled:
+            price_lines = (
+                f"\n• Себестоимость: {format_price_val(cost_price)}"
+                f"\n• Розничная цена: {format_price_val(retail_price)}"
+            )
         result_text = (
             f"✅ <b>Новая позиция добавлена в справочник!</b>\n"
             f"• Наименование: {esc(name)}\n• Ед. измерения: {esc(unit)}\n• Категория: {esc(cat_clean)}"
+            f"{price_lines}"
         )
     except Exception as e:
         result_text = f"❌ Ошибка при сохранении в справочник: {esc(e)}"
     await state.clear()
     if isinstance(message_or_call, types.CallbackQuery):
         await message_or_call.message.edit_text(result_text)
-        await send_with_fresh_keyboard(message_or_call.message, "Главное меню:", has_workspace=True)
+        await send_with_fresh_keyboard(message_or_call.message, "Главное меню:", has_workspace=True, pricing_enabled=pricing_enabled)
         await message_or_call.answer()
     else:
         await send_with_fresh_keyboard(
             message_or_call,
             result_text,
             has_workspace=True,
+            pricing_enabled=pricing_enabled,
         )
 
 
@@ -2677,14 +3403,14 @@ async def process_category_idx_callback(callback: types.CallbackQuery, state: FS
     data = await state.get_data()
     categories = data.get("categories", [])
     if 0 <= idx < len(categories):
-        await save_catalog_item(callback, state, categories[idx])
+        await _after_category_in_add_catalog(callback, state, categories[idx])
     else:
         await callback.answer("Категория не найдена", show_alert=True)
 
 
 @dp.message(AddCatalogStates.entering_category)
 async def process_category_text(message: types.Message, state: FSMContext):
-    await save_catalog_item(message, state, message.text or "")
+    await _after_category_in_add_catalog(message, state, message.text or "")
 
 
 @dp.message(F.text == "✏️ Редактировать позицию")
@@ -2699,6 +3425,7 @@ async def start_edit_catalog_item(message: types.Message, state: FSMContext):
             message,
             "В справочнике пока нет позиций для редактирования.",
             has_workspace=True,
+            pricing_enabled=bool(ws.get("pricing_enabled")),
         )
         return
 
@@ -2720,6 +3447,7 @@ async def process_choose_item_to_edit(callback: types.CallbackQuery, state: FSMC
     ws_id = int(ws_id_str)
     item_id = int(item_id_str)
 
+    ws_info = db_get_workspace_info(ws_id)
     item = db_get_catalog_item(ws_id, item_id)
     if not item:
         await callback.message.edit_text("Позиция не найдена.")
@@ -2735,10 +3463,13 @@ async def process_choose_item_to_edit(callback: types.CallbackQuery, state: FSMC
 
     await state.update_data(
         workspace_id=ws_id,
+        pricing_enabled=bool(ws_info.get("pricing_enabled")) if ws_info else False,
         item_id=item_id,
         old_name=item["name"],
         old_unit=item["unit"],
         old_category=item["category"],
+        old_cost_price=float(item.get("cost_price") or 0.0),
+        old_retail_price=float(item.get("retail_price") or 0.0),
         categories=existing_categories,
     )
     await state.set_state(EditCatalogStates.entering_name)
@@ -2847,13 +3578,107 @@ async def process_edit_unit_text(message: types.Message, state: FSMContext):
     await ask_edit_category(message, state, unit, edit=False)
 
 
+async def _after_category_in_edit_catalog(message_or_call, state: FSMContext, raw_category: str):
+    data = await state.get_data()
+    cat_clean = data["old_category"] if raw_category == "__KEEP__" else " ".join((raw_category or "").strip().split())
+    if not cat_clean:
+        msg = "Категория не может быть пустой. Введите категорию текстом или выберите из списка:"
+        if isinstance(message_or_call, types.CallbackQuery):
+            await message_or_call.message.answer(msg, reply_markup=get_cancel_keyboard())
+            await message_or_call.answer()
+        else:
+            await message_or_call.answer(msg, reply_markup=get_cancel_keyboard())
+        return
+
+    await state.update_data(edit_category=cat_clean)
+    if not bool(data.get("pricing_enabled")):
+        await finish_edit_catalog_item(message_or_call, state, cat_clean)
+        return
+
+    old_cost = float(data.get("old_cost_price") or 0.0)
+    await state.set_state(EditCatalogStates.entering_cost_price)
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"Оставить «{format_price_val(old_cost)}»", callback_data="ecost:keep")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")],
+        ]
+    )
+    msg = (
+        f"Категория: <b>{esc(cat_clean)}</b>\n"
+        f"Введите <b>новую себестоимость</b> или нажмите кнопку, чтобы оставить текущую:"
+    )
+    if isinstance(message_or_call, types.CallbackQuery):
+        await message_or_call.message.edit_text(msg, reply_markup=markup)
+        await message_or_call.answer()
+    else:
+        await message_or_call.answer(msg, reply_markup=markup)
+
+
+@dp.callback_query(EditCatalogStates.entering_cost_price, F.data == "ecost:keep")
+async def keep_edit_cost_cb(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await callback.answer()
+    await _ask_edit_retail(callback.message, state, float(data.get("old_cost_price") or 0.0), edit=True)
+
+
+@dp.message(EditCatalogStates.entering_cost_price)
+async def process_edit_cost_text(message: types.Message, state: FSMContext):
+    ok, val = parse_optional_price(message.text or "")
+    if not ok or val is None:
+        await message.answer("Введите корректную себестоимость (неотрицательное число):", reply_markup=get_cancel_keyboard())
+        return
+    await _ask_edit_retail(message, state, val, edit=False)
+
+
+async def _ask_edit_retail(target_message: types.Message, state: FSMContext, cost_price: float, edit: bool = False):
+    await state.update_data(edit_cost_price=cost_price)
+    await state.set_state(EditCatalogStates.entering_retail_price)
+    data = await state.get_data()
+    old_retail = float(data.get("old_retail_price") or 0.0)
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"Оставить «{format_price_val(old_retail)}»", callback_data="eretail:keep")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")],
+        ]
+    )
+    msg = (
+        f"Себестоимость: <b>{format_price_val(cost_price)}</b>\n"
+        f"Введите <b>новую розничную цену</b> или нажмите кнопку, чтобы оставить текущую:"
+    )
+    if edit:
+        await target_message.edit_text(msg, reply_markup=markup)
+    else:
+        await target_message.answer(msg, reply_markup=markup)
+
+
+@dp.callback_query(EditCatalogStates.entering_retail_price, F.data == "eretail:keep")
+async def keep_edit_retail_cb(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await state.update_data(edit_retail_price=float(data.get("old_retail_price") or 0.0))
+    await finish_edit_catalog_item(callback, state, data["edit_category"])
+
+
+@dp.message(EditCatalogStates.entering_retail_price)
+async def process_edit_retail_text(message: types.Message, state: FSMContext):
+    ok, val = parse_optional_price(message.text or "")
+    if not ok or val is None:
+        await message.answer("Введите корректную розничную цену (неотрицательное число):", reply_markup=get_cancel_keyboard())
+        return
+    data = await state.get_data()
+    await state.update_data(edit_retail_price=val)
+    await finish_edit_catalog_item(message, state, data["edit_category"])
+
+
 async def finish_edit_catalog_item(message_or_call, state: FSMContext, raw_category: str):
     data = await state.get_data()
     ws_id = int(data["workspace_id"])
+    pricing_enabled = bool(data.get("pricing_enabled"))
     item_id = int(data["item_id"])
     new_name = data["edit_name"]
     new_unit = data["edit_unit"]
     cat_clean = data["old_category"] if raw_category == "__KEEP__" else " ".join((raw_category or "").strip().split())
+    cost_val = float(data.get("edit_cost_price", data.get("old_cost_price", 0.0)) or 0.0)
+    retail_val = float(data.get("edit_retail_price", data.get("old_retail_price", 0.0)) or 0.0)
 
     if not cat_clean:
         msg = "Категория не может быть пустой. Введите категорию текстом или выберите из списка:"
@@ -2864,7 +3689,15 @@ async def finish_edit_catalog_item(message_or_call, state: FSMContext, raw_categ
             await message_or_call.answer(msg, reply_markup=get_cancel_keyboard())
         return
 
-    status, _ = db_update_catalog_item(ws_id, item_id, new_name, new_unit, cat_clean)
+    status, _ = db_update_catalog_item(
+        ws_id,
+        item_id,
+        new_name,
+        new_unit,
+        cat_clean,
+        new_cost_price=cost_val,
+        new_retail_price=retail_val,
+    )
     await state.clear()
 
     if status == "not_found":
@@ -2872,19 +3705,26 @@ async def finish_edit_catalog_item(message_or_call, state: FSMContext, raw_categ
     elif status == "duplicate":
         res = f"❌ Позиция с названием <b>«{esc(new_name)}»</b> уже существует."
     else:
+        price_extra = ""
+        if pricing_enabled:
+            price_extra = (
+                f"\n• Себестоимость: {format_price_val(cost_val)}"
+                f"\n• Розничная цена: {format_price_val(retail_val)}"
+            )
         res = (
             f"✅ <b>Позиция обновлена!</b>\n"
             f"• Наименование: {esc(new_name)}\n"
             f"• Ед. измерения: {esc(new_unit)}\n"
             f"• Категория: {esc(cat_clean)}"
+            f"{price_extra}"
         )
 
     if isinstance(message_or_call, types.CallbackQuery):
         await message_or_call.message.edit_text(res)
-        await send_with_fresh_keyboard(message_or_call.message, "Главное меню:", has_workspace=True)
+        await send_with_fresh_keyboard(message_or_call.message, "Главное меню:", has_workspace=True, pricing_enabled=pricing_enabled)
         await message_or_call.answer()
     else:
-        await send_with_fresh_keyboard(message_or_call, res, has_workspace=True)
+        await send_with_fresh_keyboard(message_or_call, res, has_workspace=True, pricing_enabled=pricing_enabled)
 
 
 @dp.callback_query(EditCatalogStates.entering_category, F.data.startswith("ecat_idx:"))
@@ -2893,19 +3733,19 @@ async def process_edit_category_idx_cb(callback: types.CallbackQuery, state: FSM
     data = await state.get_data()
     categories = data.get("categories", [])
     if 0 <= idx < len(categories):
-        await finish_edit_catalog_item(callback, state, categories[idx])
+        await _after_category_in_edit_catalog(callback, state, categories[idx])
     else:
         await callback.answer("Категория не найдена", show_alert=True)
 
 
 @dp.callback_query(EditCatalogStates.entering_category, F.data == "ecat:__KEEP__")
 async def process_edit_category_keep_cb(callback: types.CallbackQuery, state: FSMContext):
-    await finish_edit_catalog_item(callback, state, "__KEEP__")
+    await _after_category_in_edit_catalog(callback, state, "__KEEP__")
 
 
 @dp.message(EditCatalogStates.entering_category)
 async def process_edit_category_text(message: types.Message, state: FSMContext):
-    await finish_edit_catalog_item(message, state, message.text or "")
+    await _after_category_in_edit_catalog(message, state, message.text or "")
 
 
 # --- ПРИХОД И РАСХОД ---
@@ -2916,7 +3756,12 @@ async def start_operation(message: types.Message, state: FSMContext):
         return
     op_type = "Приход" if "Приход" in message.text else "Расход"
     await state.clear()
-    await state.update_data(op_type=op_type, workspace_id=ws["id"], workspace_title=ws["title"])
+    await state.update_data(
+        op_type=op_type,
+        workspace_id=ws["id"],
+        workspace_title=ws["title"],
+        pricing_enabled=bool(ws.get("pricing_enabled")),
+    )
     today_str = datetime.now().strftime("%d.%m.%Y")
     date_markup = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -3138,15 +3983,133 @@ async def process_inline_new_item_name(message: types.Message, state: FSMContext
     )
 
 
-async def _create_inline_item_and_ask_qty(target_message: types.Message, state: FSMContext, unit: str, edit: bool = False):
+async def _after_new_item_unit(message_or_call, state: FSMContext, unit: str, edit: bool = False):
+    unit_clean = (unit or "").strip() or "шт"
+    await state.update_data(inline_new_unit=unit_clean)
+    data = await state.get_data()
+    if not bool(data.get("pricing_enabled")):
+        await _create_inline_item_and_ask_qty(message_or_call, state, cost_price=0.0, retail_price=0.0, edit=edit)
+        return
+
+    await state.set_state(OperationStates.entering_new_item_cost)
+    skip_markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Пропустить (0)", callback_data="op_ncost_skip")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")],
+        ]
+    )
+    msg = (
+        f"Новая позиция: <b>{esc(data['inline_new_name'])}</b> ({esc(unit_clean)})\n"
+        f"Введите <b>себестоимость</b> за единицу или нажмите кнопку:"
+    )
+    if edit:
+        await message_or_call.edit_text(msg, reply_markup=skip_markup)
+    else:
+        await message_or_call.answer(msg, reply_markup=skip_markup)
+
+
+@dp.callback_query(OperationStates.entering_new_item_unit, F.data.startswith("op_nunit:"))
+async def process_inline_new_item_unit_cb(callback: types.CallbackQuery, state: FSMContext):
+    unit = callback.data.split(":", 1)[1]
+    await callback.answer()
+    await _after_new_item_unit(callback.message, state, unit, edit=True)
+
+
+@dp.message(OperationStates.entering_new_item_unit)
+async def process_inline_new_item_unit_text(message: types.Message, state: FSMContext):
+    unit = (message.text or "").strip()
+    if not unit:
+        await message.answer("Введите единицу измерения текстом или выберите кнопку выше:", reply_markup=get_cancel_keyboard())
+        return
+    await _after_new_item_unit(message, state, unit, edit=False)
+
+
+@dp.callback_query(OperationStates.entering_new_item_cost, F.data == "op_ncost_skip")
+async def op_ncost_skip_cb(callback: types.CallbackQuery, state: FSMContext):
+    await callback.answer()
+    await _ask_inline_new_item_retail(callback.message, state, 0.0, edit=True)
+
+
+@dp.message(OperationStates.entering_new_item_cost)
+async def op_ncost_text(message: types.Message, state: FSMContext):
+    ok, val = parse_optional_price(message.text or "")
+    if not ok or val is None:
+        await message.answer("Введите корректную себестоимость (неотрицательное число):", reply_markup=get_cancel_keyboard())
+        return
+    await _ask_inline_new_item_retail(message, state, val, edit=False)
+
+
+async def _ask_inline_new_item_retail(target_message: types.Message, state: FSMContext, cost_price: float, edit: bool = False):
+    await state.update_data(inline_new_cost=cost_price)
+    await state.set_state(OperationStates.entering_new_item_retail)
+    skip_markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="Пропустить (0)", callback_data="op_nretail_skip")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")],
+        ]
+    )
+    msg = (
+        f"Себестоимость: <b>{format_price_val(cost_price)}</b>\n"
+        f"Введите <b>розничную цену</b> за единицу или нажмите кнопку:"
+    )
+    if edit:
+        await target_message.edit_text(msg, reply_markup=skip_markup)
+    else:
+        await target_message.answer(msg, reply_markup=skip_markup)
+
+
+@dp.callback_query(OperationStates.entering_new_item_retail, F.data == "op_nretail_skip")
+async def op_nretail_skip_cb(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    await callback.answer()
+    await _create_inline_item_and_ask_qty(
+        callback.message,
+        state,
+        cost_price=float(data.get("inline_new_cost") or 0.0),
+        retail_price=0.0,
+        edit=True,
+    )
+
+
+@dp.message(OperationStates.entering_new_item_retail)
+async def op_nretail_text(message: types.Message, state: FSMContext):
+    ok, val = parse_optional_price(message.text or "")
+    if not ok or val is None:
+        await message.answer("Введите корректную розничную цену (неотрицательное число):", reply_markup=get_cancel_keyboard())
+        return
+    data = await state.get_data()
+    await _create_inline_item_and_ask_qty(
+        message,
+        state,
+        cost_price=float(data.get("inline_new_cost") or 0.0),
+        retail_price=val,
+        edit=False,
+    )
+
+
+async def _create_inline_item_and_ask_qty(
+    target_message: types.Message,
+    state: FSMContext,
+    cost_price: float = 0.0,
+    retail_price: float = 0.0,
+    edit: bool = False,
+):
     data = await state.get_data()
     ws_id = int(data["workspace_id"])
+    pricing_enabled = bool(data.get("pricing_enabled"))
     name = data["inline_new_name"]
     category = data.get("inline_new_category") or "Основное"
-    unit_clean = (unit or "").strip() or "шт"
+    unit_clean = (data.get("inline_new_unit") or "шт").strip() or "шт"
 
     try:
-        db_add_catalog_item(ws_id, name, unit_clean, category)
+        db_add_catalog_item(
+            ws_id,
+            name,
+            unit_clean,
+            category,
+            cost_price=cost_price,
+            retail_price=retail_price,
+        )
     except Exception as e:
         err_text = f"❌ Не удалось создать позицию: {esc(e)}"
         if edit:
@@ -3159,32 +4122,25 @@ async def _create_inline_item_and_ask_qty(target_message: types.Message, state: 
         item_name=name,
         item_unit=unit_clean,
         item_category=category,
+        item_cost_price=cost_price,
+        item_retail_price=retail_price,
+        op_cost_price=cost_price,
+        op_retail_price=retail_price,
     )
     await state.set_state(OperationStates.entering_quantity)
+    price_info = (
+        f", себ. {format_price_val(cost_price)}, розн. {format_price_val(retail_price)}"
+        if pricing_enabled
+        else ""
+    )
     msg_text = (
-        f"✅ Позиция <b>{esc(name)}</b> ({esc(unit_clean)}, категория <b>{esc(category)}</b>) добавлена!\n"
+        f"✅ Позиция <b>{esc(name)}</b> ({esc(unit_clean)}, категория <b>{esc(category)}</b>{esc(price_info)}) добавлена!\n"
         f"Введите количество (числом):"
     )
     if edit:
         await target_message.edit_text(msg_text)
     else:
         await target_message.answer(msg_text, reply_markup=get_cancel_keyboard())
-
-
-@dp.callback_query(OperationStates.entering_new_item_unit, F.data.startswith("op_nunit:"))
-async def process_inline_new_item_unit_cb(callback: types.CallbackQuery, state: FSMContext):
-    unit = callback.data.split(":", 1)[1]
-    await callback.answer()
-    await _create_inline_item_and_ask_qty(callback.message, state, unit, edit=True)
-
-
-@dp.message(OperationStates.entering_new_item_unit)
-async def process_inline_new_item_unit_text(message: types.Message, state: FSMContext):
-    unit = (message.text or "").strip()
-    if not unit:
-        await message.answer("Введите единицу измерения текстом или выберите кнопку выше:", reply_markup=get_cancel_keyboard())
-        return
-    await _create_inline_item_and_ask_qty(message, state, unit, edit=False)
 
 
 @dp.callback_query(F.data == "op_search")
@@ -3322,14 +4278,25 @@ async def process_item_choice(callback: types.CallbackQuery, state: FSMContext):
         return
 
     item_name = item_info["name"]
+    c_price = float(item_info.get("cost_price") or 0.0)
+    r_price = float(item_info.get("retail_price") or 0.0)
     await state.update_data(
         item_name=item_name,
         item_unit=item_info.get("unit", ""),
         item_category=item_info.get("category", ""),
+        item_cost_price=c_price,
+        item_retail_price=r_price,
+        op_cost_price=c_price,
+        op_retail_price=r_price,
     )
     await state.set_state(OperationStates.entering_quantity)
     unit_hint = f" ({esc(item_info['unit'])})" if item_info.get("unit") else ""
-    await callback.message.edit_text(f"Выбрано: <b>{esc(item_name)}</b>{unit_hint}\nВведите количество (числом):")
+    price_hint = ""
+    if bool(data.get("pricing_enabled")):
+        price_hint = f"\n<i>Себестоимость: {format_price_val(c_price)} · Розница: {format_price_val(r_price)}</i>"
+    await callback.message.edit_text(
+        f"Выбрано: <b>{esc(item_name)}</b>{unit_hint}{price_hint}\nВведите количество (числом):"
+    )
     await callback.answer()
 
 
@@ -3362,7 +4329,7 @@ async def process_quantity(message: types.Message, state: FSMContext):
                 reply_markup=warn_markup,
             )
             return
-    await ask_comment_step(message, state, qty)
+    await _after_quantity_accepted(message, state, qty, edit=False)
 
 
 @dp.callback_query(OperationStates.entering_quantity, F.data == "reenter_qty")
@@ -3377,7 +4344,94 @@ async def force_qty_ok_cb(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
     qty = float(data.get("pending_qty", 0.0))
     await callback.answer()
+    await _after_quantity_accepted(callback.message, state, qty, edit=True)
+
+
+async def _after_quantity_accepted(target_message: types.Message, state: FSMContext, qty: float, edit: bool = False):
+    await state.update_data(quantity=qty)
+    data = await state.get_data()
+    if not bool(data.get("pricing_enabled")):
+        await ask_comment_step(target_message, state, qty, edit=edit)
+        return
+
+    def_cost = float(data.get("item_cost_price") or 0.0)
+    await state.update_data(op_cost_price=def_cost)
+    await state.set_state(OperationStates.entering_op_cost)
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"Оставить {format_price_val(def_cost)}", callback_data="opcost:keep")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")],
+        ]
+    )
+    msg = (
+        f"Количество: <b>{qty:g}</b>\n"
+        f"Введите <b>себестоимость</b> за единицу для этой операции или нажмите кнопку:"
+    )
+    if edit:
+        await target_message.edit_text(msg, reply_markup=markup)
+    else:
+        await target_message.answer(msg, reply_markup=markup)
+
+
+@dp.callback_query(OperationStates.entering_op_cost, F.data == "opcost:keep")
+async def opcost_keep_cb(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    cost_val = float(data.get("item_cost_price") or 0.0)
+    await callback.answer()
+    await _ask_op_retail(callback.message, state, cost_val, edit=True)
+
+
+@dp.message(OperationStates.entering_op_cost)
+async def opcost_text(message: types.Message, state: FSMContext):
+    ok, val = parse_optional_price(message.text or "")
+    if not ok or val is None:
+        await message.answer("Введите корректную себестоимость (неотрицательное число):", reply_markup=get_cancel_keyboard())
+        return
+    await _ask_op_retail(message, state, val, edit=False)
+
+
+async def _ask_op_retail(target_message: types.Message, state: FSMContext, cost_val: float, edit: bool = False):
+    await state.update_data(op_cost_price=cost_val)
+    data = await state.get_data()
+    def_retail = float(data.get("item_retail_price") or 0.0)
+    await state.update_data(op_retail_price=def_retail)
+    await state.set_state(OperationStates.entering_op_retail)
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"Оставить {format_price_val(def_retail)}", callback_data="opretail:keep")],
+            [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel")],
+        ]
+    )
+    msg = (
+        f"Себестоимость: <b>{format_price_val(cost_val)}</b>\n"
+        f"Введите <b>розничную цену</b> за единицу для этой операции или нажмите кнопку:"
+    )
+    if edit:
+        await target_message.edit_text(msg, reply_markup=markup)
+    else:
+        await target_message.answer(msg, reply_markup=markup)
+
+
+@dp.callback_query(OperationStates.entering_op_retail, F.data == "opretail:keep")
+async def opretail_keep_cb(callback: types.CallbackQuery, state: FSMContext):
+    data = await state.get_data()
+    qty = float(data.get("quantity") or 0.0)
+    retail_val = float(data.get("item_retail_price") or 0.0)
+    await state.update_data(op_retail_price=retail_val)
+    await callback.answer()
     await ask_comment_step(callback.message, state, qty, edit=True)
+
+
+@dp.message(OperationStates.entering_op_retail)
+async def opretail_text(message: types.Message, state: FSMContext):
+    ok, val = parse_optional_price(message.text or "")
+    if not ok or val is None:
+        await message.answer("Введите корректную розничную цену (неотрицательное число):", reply_markup=get_cancel_keyboard())
+        return
+    data = await state.get_data()
+    qty = float(data.get("quantity") or 0.0)
+    await state.update_data(op_retail_price=val)
+    await ask_comment_step(message, state, qty, edit=False)
 
 
 async def ask_comment_step(target_message: types.Message, state: FSMContext, qty: float, edit: bool = False):
@@ -3400,11 +4454,21 @@ async def show_confirmation(target_message: types.Message, state: FSMContext, co
     await state.update_data(comment=comment)
     await state.set_state(OperationStates.confirming)
     data = await state.get_data()
+    qty = float(data["quantity"])
     unit = f" {esc(data.get('item_unit'))}" if data.get("item_unit") else ""
+    price_block = ""
+    if bool(data.get("pricing_enabled")):
+        cp = float(data.get("op_cost_price") or 0.0)
+        rp = float(data.get("op_retail_price") or 0.0)
+        price_block = (
+            f"\n• Себестоимость: <b>{format_price_val(cp)}</b> (сумма: <b>{format_price_val(cp * qty)}</b>)"
+            f"\n• Розничная цена: <b>{format_price_val(rp)}</b> (сумма: <b>{format_price_val(rp * qty)}</b>)"
+        )
     text = (
         f"🔎 <b>Проверьте данные перед записью:</b>\n"
         f"• Дата: <b>{esc(data['op_date'])}</b>\n• Операция: <b>{esc(data['op_type'])}</b>\n"
-        f"• Позиция: <b>{esc(data['item_name'])}</b>\n• Количество: <b>{data['quantity']:g}</b>{unit}\n"
+        f"• Позиция: <b>{esc(data['item_name'])}</b>\n• Количество: <b>{qty:g}</b>{unit}"
+        f"{price_block}\n"
         f"• Комментарий: {esc(comment) if comment else '—'}"
     )
     confirm_markup = InlineKeyboardMarkup(
@@ -3436,12 +4500,15 @@ async def comment_text_handler(message: types.Message, state: FSMContext):
 async def confirm_save_handler(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
     ws_id = int(data["workspace_id"])
+    pricing_enabled = bool(data.get("pricing_enabled"))
     op_type = data["op_type"]
     item_name = data["item_name"]
     qty = float(data["quantity"])
     op_date = data["op_date"]
     unit = data.get("item_unit", "")
     category = data.get("item_category", "")
+    cost_price = float(data.get("op_cost_price") or 0.0)
+    retail_price = float(data.get("op_retail_price") or 0.0)
     comment = data.get("comment", "")
 
     user = callback.from_user
@@ -3449,17 +4516,46 @@ async def confirm_save_handler(callback: types.CallbackQuery, state: FSMContext)
     low_stock_alert = ""
 
     try:
-        db_add_movement(ws_id, op_date, op_type, item_name, qty, unit, category, comment, actor_name, user.id)
+        db_add_movement(
+            ws_id,
+            op_date,
+            op_type,
+            item_name,
+            qty,
+            unit,
+            category,
+            comment,
+            actor_name,
+            user.id,
+            cost_price=cost_price,
+            retail_price=retail_price,
+        )
+        if pricing_enabled and op_type == "Приход" and (cost_price > 0 or retail_price > 0):
+            db_update_catalog_prices(
+                ws_id,
+                item_name,
+                cost_price=cost_price if cost_price > 0 else None,
+                retail_price=retail_price if retail_price > 0 else None,
+            )
         if op_type == "Расход":
             stock_list = db_get_stock(ws_id)
             item_stock = next((x for x in stock_list if x["name"].lower() == item_name.lower()), None)
             rem_bal = item_stock["balance"] if item_stock else 0.0
             if rem_bal <= LOW_STOCK_THRESHOLD:
                 low_stock_alert = f"\n⚠️ <b>Позиция закончилась (остаток: {rem_bal:g} {esc(unit)})</b>".strip()
+
+        price_summary = ""
+        if pricing_enabled:
+            price_summary = (
+                f"\n• Себестоимость: {format_price_val(cost_price)} (сумма: {format_price_val(cost_price * qty)})"
+                f"\n• Розничная цена: {format_price_val(retail_price)} (сумма: {format_price_val(retail_price * qty)})"
+            )
         summary = (
             f"✅ <b>Запись добавлена!</b>\n"
             f"• Дата: {esc(op_date)}\n• Операция: {esc(op_type)}\n• Позиция: {esc(item_name)}\n"
-            f"• Количество: {qty:g} {esc(unit)}".strip() + "\n"
+            f"• Количество: {qty:g} {esc(unit)}".strip()
+            + price_summary
+            + "\n"
             f"• Комментарий: {esc(comment) if comment else '—'}"
             f"{low_stock_alert}"
         )
@@ -3468,7 +4564,7 @@ async def confirm_save_handler(callback: types.CallbackQuery, state: FSMContext)
 
     await state.clear()
     await callback.message.edit_text(summary)
-    await send_with_fresh_keyboard(callback.message, "Главное меню:", has_workspace=True)
+    await send_with_fresh_keyboard(callback.message, "Главное меню:", has_workspace=True, pricing_enabled=pricing_enabled)
     await callback.answer()
 
 
@@ -3479,12 +4575,14 @@ async def choose_operation_to_cancel(message: types.Message):
     if not ws:
         return
 
+    pricing_enabled = bool(ws.get("pricing_enabled"))
     rows = db_get_recent_movements(ws["id"], limit=10)
     if not rows:
         await send_with_fresh_keyboard(
             message,
             "На этом складе пока нет операций для отмены.",
             has_workspace=True,
+            pricing_enabled=pricing_enabled,
         )
         return
 
@@ -3507,6 +4605,8 @@ async def process_cancel_selected_operation(callback: types.CallbackQuery):
     _, ws_id_str, mov_id_str = callback.data.split(":", 2)
     ws_id = int(ws_id_str)
     mov_id = int(mov_id_str)
+    ws_info = db_get_workspace_info(ws_id)
+    pricing_enabled = bool(ws_info.get("pricing_enabled")) if ws_info else False
     user = callback.from_user
     is_admin = user.id in ADMIN_IDS
 
@@ -3521,7 +4621,7 @@ async def process_cancel_selected_operation(callback: types.CallbackQuery):
         return
 
     await callback.message.edit_text(f"🗑 Операция отменена (сохранена в журнале отмен): <b>{esc(info)}</b>")
-    await send_with_fresh_keyboard(callback.message, "Главное меню:", has_workspace=True)
+    await send_with_fresh_keyboard(callback.message, "Главное меню:", has_workspace=True, pricing_enabled=pricing_enabled)
     await callback.answer()
 
 
@@ -3557,6 +4657,7 @@ async def hist_show_last_cb(callback: types.CallbackQuery):
         await callback.answer()
         return
 
+    pricing_enabled = bool(ws.get("pricing_enabled"))
     rows = db_get_recent_movements(ws_id, limit=10)
     if not rows:
         await callback.message.edit_text(f"На складе <b>«{esc(ws['title'])}»</b> операций пока не было.")
@@ -3565,7 +4666,7 @@ async def hist_show_last_cb(callback: types.CallbackQuery):
 
     is_admin = callback.from_user.id in ADMIN_IDS
     lines = [f"📜 <b>Последние 10 операций («{esc(ws['title'])}»):</b>\n"]
-    lines.extend(format_movements_lines(rows, callback.message.chat, is_admin))
+    lines.extend(format_movements_lines(rows, callback.message.chat, is_admin, pricing_enabled=pricing_enabled))
     await callback.message.edit_text("\n".join(lines))
     await send_with_fresh_keyboard(
         callback.message,
@@ -3573,6 +4674,7 @@ async def hist_show_last_cb(callback: types.CallbackQuery):
         has_workspace=True,
         is_admin=is_admin,
         in_menu=True,
+        pricing_enabled=pricing_enabled,
     )
     await callback.answer()
 
@@ -3616,6 +4718,7 @@ async def hist_by_date_cb(callback: types.CallbackQuery):
         await callback.answer()
         return
 
+    pricing_enabled = bool(ws.get("pricing_enabled"))
     is_admin = callback.from_user.id in ADMIN_IDS
     rows = db_get_movements_by_date(ws_id, date_str, limit=30)
     if not rows:
@@ -3628,12 +4731,13 @@ async def hist_by_date_cb(callback: types.CallbackQuery):
             has_workspace=True,
             is_admin=is_admin,
             in_menu=True,
+            pricing_enabled=pricing_enabled,
         )
         await callback.answer()
         return
 
     lines = [f"📅 <b>Операции за {esc(date_str)} («{esc(ws['title'])}»):</b>\n"]
-    lines.extend(format_movements_lines(rows, callback.message.chat, is_admin))
+    lines.extend(format_movements_lines(rows, callback.message.chat, is_admin, pricing_enabled=pricing_enabled))
     await callback.message.edit_text("\n".join(lines))
     await send_with_fresh_keyboard(
         callback.message,
@@ -3641,6 +4745,7 @@ async def hist_by_date_cb(callback: types.CallbackQuery):
         has_workspace=True,
         is_admin=is_admin,
         in_menu=True,
+        pricing_enabled=pricing_enabled,
     )
     await callback.answer()
 
@@ -3678,6 +4783,7 @@ async def hist_custom_date_process(message: types.Message, state: FSMContext):
         await send_with_fresh_keyboard(message, "Склад не найден.", has_workspace=True)
         return
 
+    pricing_enabled = bool(ws.get("pricing_enabled"))
     rows = db_get_movements_by_date(ws_id, date_str, limit=30)
     if not rows:
         await send_with_fresh_keyboard(
@@ -3686,17 +4792,19 @@ async def hist_custom_date_process(message: types.Message, state: FSMContext):
             has_workspace=True,
             is_admin=is_admin,
             in_menu=True,
+            pricing_enabled=pricing_enabled,
         )
         return
 
     lines = [f"📅 <b>Операции за {esc(date_str)} («{esc(ws['title'])}»):</b>\n"]
-    lines.extend(format_movements_lines(rows, message.chat, is_admin))
+    lines.extend(format_movements_lines(rows, message.chat, is_admin, pricing_enabled=pricing_enabled))
     await send_with_fresh_keyboard(
         message,
         "\n".join(lines),
         has_workspace=True,
         is_admin=is_admin,
         in_menu=True,
+        pricing_enabled=pricing_enabled,
     )
 
 
@@ -3829,6 +4937,7 @@ async def hist_by_item_id_cb(callback: types.CallbackQuery):
         await callback.answer()
         return
 
+    pricing_enabled = bool(ws.get("pricing_enabled"))
     item_obj = db_get_catalog_item(ws_id, item_id)
     if not item_obj:
         await callback.message.edit_text("Позиция не найдена.")
@@ -3844,10 +4953,16 @@ async def hist_by_item_id_cb(callback: types.CallbackQuery):
     unit = item_stock["unit"] if item_stock else (item_obj.get("unit") or (rows[0]["unit"] if rows else ""))
     unit_str = f" {esc(unit)}" if unit else ""
 
+    price_line = ""
+    if pricing_enabled:
+        cp = float(item_obj.get("cost_price") or 0.0)
+        rp = float(item_obj.get("retail_price") or 0.0)
+        price_line = f"\nСебестоимость: <b>{format_price_val(cp)}</b> · Розничная цена: <b>{format_price_val(rp)}</b>"
+
     if not rows:
         await callback.message.edit_text(
             f"📦 <b>{esc(item_name)}</b> («{esc(ws['title'])}»)\n"
-            f"Текущий остаток: <b>{cur_bal:g}</b>{unit_str}\n\n"
+            f"Текущий остаток: <b>{cur_bal:g}</b>{unit_str}{price_line}\n\n"
             f"Операций по этой позиции пока не было.",
         )
         await send_with_fresh_keyboard(
@@ -3856,15 +4971,16 @@ async def hist_by_item_id_cb(callback: types.CallbackQuery):
             has_workspace=True,
             is_admin=is_admin,
             in_menu=True,
+            pricing_enabled=pricing_enabled,
         )
         await callback.answer()
         return
 
     lines = [
         f"📦 <b>История по позиции «{esc(item_name)}» («{esc(ws['title'])}»)</b>",
-        f"Текущий остаток: <b>{cur_bal:g}</b>{unit_str}\n",
+        f"Текущий остаток: <b>{cur_bal:g}</b>{unit_str}{price_line}\n",
     ]
-    lines.extend(format_movements_lines(rows, callback.message.chat, is_admin))
+    lines.extend(format_movements_lines(rows, callback.message.chat, is_admin, pricing_enabled=pricing_enabled))
     await callback.message.edit_text("\n".join(lines))
     await send_with_fresh_keyboard(
         callback.message,
@@ -3872,6 +4988,7 @@ async def hist_by_item_id_cb(callback: types.CallbackQuery):
         has_workspace=True,
         is_admin=is_admin,
         in_menu=True,
+        pricing_enabled=pricing_enabled,
     )
     await callback.answer()
 
@@ -3942,12 +5059,14 @@ async def show_stock(message: types.Message, state: FSMContext):
     ws = await ensure_workspace(message)
     if not ws:
         return
+    pricing_enabled = bool(ws.get("pricing_enabled"))
     stock_list = db_get_stock(ws["id"])
     if not stock_list:
         await send_with_fresh_keyboard(
             message,
             "В справочнике пока нет позиций. Нажмите «📝 Добавить позицию» или «📤 Загрузить остатки из Excel».",
             has_workspace=True,
+            pricing_enabled=pricing_enabled,
         )
         return
 
@@ -3992,6 +5111,7 @@ async def stk_show_all_cb(callback: types.CallbackQuery, state: FSMContext):
         await callback.answer()
         return
 
+    pricing_enabled = bool(ws.get("pricing_enabled"))
     stock_list = db_get_stock(ws_id)
     await state.clear()
     if not stock_list:
@@ -3999,9 +5119,9 @@ async def stk_show_all_cb(callback: types.CallbackQuery, state: FSMContext):
         await callback.answer()
         return
 
-    text = format_stock_lines(ws["title"], stock_list)
+    text = format_stock_lines(ws["title"], stock_list, pricing_enabled=pricing_enabled)
     await callback.message.edit_text(text)
-    await send_with_fresh_keyboard(callback.message, "Главное меню:", has_workspace=True)
+    await send_with_fresh_keyboard(callback.message, "Главное меню:", has_workspace=True, pricing_enabled=pricing_enabled)
     await callback.answer()
 
 
@@ -4061,6 +5181,7 @@ async def stk_show_cat_all_cb(callback: types.CallbackQuery, state: FSMContext):
         await callback.answer()
         return
 
+    pricing_enabled = bool(ws.get("pricing_enabled"))
     data = await state.get_data()
     categories = data.get("stock_categories") or []
     stock_list = data.get("stock_items") or db_get_stock(ws_id)
@@ -4080,9 +5201,10 @@ async def stk_show_cat_all_cb(callback: types.CallbackQuery, state: FSMContext):
         ws["title"],
         filtered,
         heading=f"📦 <b>Остатки · {esc(cat)} («{esc(ws['title'])}»):</b>",
+        pricing_enabled=pricing_enabled,
     )
     await callback.message.edit_text(text)
-    await send_with_fresh_keyboard(callback.message, "Главное меню:", has_workspace=True)
+    await send_with_fresh_keyboard(callback.message, "Главное меню:", has_workspace=True, pricing_enabled=pricing_enabled)
     await callback.answer()
 
 
@@ -4143,6 +5265,7 @@ async def stk_show_single_item_cb(callback: types.CallbackQuery, state: FSMConte
         await callback.answer()
         return
 
+    pricing_enabled = bool(ws.get("pricing_enabled"))
     stock_list = db_get_stock(ws_id)
     item = next((x for x in stock_list if int(x["id"]) == item_id), None)
     if not item:
@@ -4156,23 +5279,36 @@ async def stk_show_single_item_cb(callback: types.CallbackQuery, state: FSMConte
             "name": cat_item["name"],
             "unit": cat_item["unit"],
             "category": cat_item["category"],
+            "cost_price": float(cat_item.get("cost_price") or 0.0),
+            "retail_price": float(cat_item.get("retail_price") or 0.0),
             "balance": 0.0,
         }
 
     await state.clear()
+    bal = float(item["balance"])
     unit_str = f" {esc(item['unit'])}" if item["unit"] else ""
-    if item["balance"] < 0:
+    if bal < 0:
         status_line = "🔴 Отрицательный остаток"
-    elif item["balance"] == 0:
+    elif bal == 0:
         status_line = "🟡 Товар закончился"
     else:
         status_line = "🟢 В наличии"
+
+    price_block = ""
+    if pricing_enabled:
+        cp = float(item.get("cost_price") or 0.0)
+        rp = float(item.get("retail_price") or 0.0)
+        price_block = (
+            f"\n• Себестоимость: <b>{format_price_val(cp)}</b> (сумма: <b>{format_price_val(bal * cp)}</b>)"
+            f"\n• Розничная цена: <b>{format_price_val(rp)}</b> (сумма: <b>{format_price_val(bal * rp)}</b>)"
+        )
 
     text = (
         f"📦 <b>{esc(item['name'])}</b>\n"
         f"• Склад: <b>«{esc(ws['title'])}»</b>\n"
         f"• Категория: {esc(item['category'])}\n"
-        f"• Текущий остаток: <b>{item['balance']:g}</b>{unit_str} ({status_line})"
+        f"• Текущий остаток: <b>{bal:g}</b>{unit_str} ({status_line})"
+        f"{price_block}"
     )
     back_markup = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -4181,7 +5317,7 @@ async def stk_show_single_item_cb(callback: types.CallbackQuery, state: FSMConte
         ]
     )
     await callback.message.edit_text(text, reply_markup=back_markup)
-    await send_with_fresh_keyboard(callback.message, "Главное меню:", has_workspace=True)
+    await send_with_fresh_keyboard(callback.message, "Главное меню:", has_workspace=True, pricing_enabled=pricing_enabled)
     await callback.answer()
 
 
@@ -4191,12 +5327,14 @@ async def export_stock_excel(message: types.Message):
     if not ws:
         return
 
+    pricing_enabled = bool(ws.get("pricing_enabled"))
     stock_list = db_get_stock(ws["id"])
     if not stock_list:
         await send_with_fresh_keyboard(
             message,
             "В справочнике пока нет позиций для выгрузки.",
             has_workspace=True,
+            pricing_enabled=pricing_enabled,
         )
         return
 
@@ -4205,7 +5343,7 @@ async def export_stock_excel(message: types.Message):
 
     if HAS_OPENPYXL:
         movements = db_get_all_movements_for_export(ws["id"])
-        xlsx_bytes = build_stock_xlsx_bytes(ws["title"], stock_list, movements)
+        xlsx_bytes = build_stock_xlsx_bytes(ws["title"], stock_list, movements, pricing_enabled=pricing_enabled)
         doc = BufferedInputFile(xlsx_bytes, filename=f"ostatki_{safe_title}_{stamp}.xlsx")
         await message.answer_document(
             doc,
@@ -4213,7 +5351,7 @@ async def export_stock_excel(message: types.Message):
             reply_markup=get_main_keyboard(has_workspace=True),
         )
     else:
-        csv_bytes = build_stock_csv_bytes(ws["title"], stock_list)
+        csv_bytes = build_stock_csv_bytes(ws["title"], stock_list, pricing_enabled=pricing_enabled)
         doc = BufferedInputFile(csv_bytes, filename=f"ostatki_{safe_title}_{stamp}.csv")
         await message.answer_document(
             doc,
